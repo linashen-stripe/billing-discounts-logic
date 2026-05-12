@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Billing Discounts Logic</title>
+    <link rel="stylesheet" href="/css/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="control-panel">
+        <section class="panel brand-panel">
+          <p class="eyebrow">Stripe Billing Lab</p>
+          <h1>Discount continuity scenario runner</h1>
+          <p class="lede">
+            Run a single upgrade flow or the full 32-scenario matrix with Stripe
+            test clocks, then inspect every invoice, discount transition, and
+            API call.
+          </p>
+          <p class="lede lede-subtle">
+            Scenarios pin to a canonical 30-day month and advance 15 days so
+            proration math lands on clean half-period numbers.
+          </p>
+          <div class="status-strip">
+            <span class="pill" id="runtime-pill">Loading runtime…</span>
+            <span class="pill" id="catalog-pill">Checking catalog…</span>
+          </div>
+        </section>
+
+        <form id="scenario-form" class="panel config-panel">
+          <section class="form-section">
+            <div class="section-heading">
+              <span class="step-index">01</span>
+              <div>
+                <h2>Initial Discount</h2>
+                <p>Choose the Day 0 coupon on the original monthly plan.</p>
+              </div>
+            </div>
+            <div id="discount-options" class="choice-grid"></div>
+          </section>
+
+          <section class="form-section">
+            <div class="section-heading">
+              <span class="step-index">02</span>
+              <div>
+                <h2>Upgrade Path</h2>
+                <p>Compare monthly-to-monthly versus monthly-to-yearly behavior.</p>
+              </div>
+            </div>
+            <div id="path-options" class="choice-grid"></div>
+          </section>
+
+          <section class="form-section">
+            <div class="section-heading">
+              <span class="step-index">03</span>
+              <div>
+                <h2>Discount Action On Upgrade</h2>
+                <p>Control whether the existing discount is inherited, reset, replaced, or removed.</p>
+              </div>
+            </div>
+            <div id="action-options" class="choice-grid"></div>
+            <div class="replace-wrap is-hidden" id="replace-wrap">
+              <label for="replace_with">Replacement discount</label>
+              <select id="replace_with" name="replace_with"></select>
+            </div>
+          </section>
+
+          <div class="button-row">
+            <button type="submit" id="run-button" class="primary-button">
+              Run Scenario
+            </button>
+            <button type="button" id="run-all-button" class="secondary-button">
+              Run All 32 Scenarios
+            </button>
+          </div>
+
+          <div class="button-row compact-row">
+            <button type="button" id="cleanup-button" class="ghost-button" disabled>
+              Clean Up Selected
+            </button>
+            <button type="button" id="copy-csv-button" class="ghost-button" disabled>
+              Copy As CSV
+            </button>
+          </div>
+
+          <label class="inline-toggle" for="auto_cleanup_all">
+            <input type="checkbox" id="auto_cleanup_all" checked />
+            <span>Auto clean up each matrix scenario after its result is captured</span>
+          </label>
+
+          <p class="inline-message is-hidden" id="form-error"></p>
+        </form>
+
+        <section class="panel glossary-panel">
+          <div class="section-heading">
+            <span class="step-index">Info</span>
+            <div>
+              <h2>Catalog Notes</h2>
+              <p>
+                D1 and D2 are treated as calendar-window discounts. D3 and D4
+                are tagged as service-period demos and summarized from paid
+                discounted billing invoices.
+              </p>
+            </div>
+          </div>
+          <div id="catalog-summary" class="catalog-summary"></div>
+        </section>
+      </aside>
+
+      <main class="results-panel">
+        <section class="panel topbar-panel">
+          <div>
+            <p class="eyebrow">Results</p>
+            <h2 id="view-title">Single Scenario Output</h2>
+            <p id="run-status">
+              Select a scenario on the left, then run it to populate the timeline.
+            </p>
+          </div>
+          <div class="view-switch">
+            <button type="button" class="view-tab is-active" data-view="single">
+              Scenario View
+            </button>
+            <button type="button" class="view-tab" data-view="matrix">
+              Matrix View
+            </button>
+          </div>
+        </section>
+
+        <section class="panel progress-panel">
+          <div class="progress-header">
+            <div>
+              <p class="progress-label">Live Progress</p>
+              <p id="progress-copy">Idle</p>
+            </div>
+            <div class="spinner is-hidden" id="spinner" aria-hidden="true"></div>
+          </div>
+          <div class="progress-bar">
+            <span id="progress-bar-fill"></span>
+          </div>
+        </section>
+
+        <section class="view-panel is-active" id="single-view">
+          <div class="panel summary-card empty-state-card" id="summary-card">
+            Run a scenario to see the timeline, invoice math, and post-upgrade verdict.
+          </div>
+          <div class="timeline" id="timeline"></div>
+        </section>
+
+        <section class="view-panel" id="matrix-view">
+          <section class="panel matrix-panel">
+            <div class="matrix-header">
+              <div>
+                <p class="matrix-kicker">Run All Summary</p>
+                <h3>32-scenario matrix</h3>
+                <p id="matrix-status">
+                  Each row is filled as a scenario completes. Click a row to inspect its full timeline.
+                </p>
+              </div>
+              <div class="matrix-metrics">
+                <div class="metric-card">
+                  <strong id="matrix-done">0</strong>
+                  <span>Done</span>
+                </div>
+                <div class="metric-card">
+                  <strong id="matrix-running">0</strong>
+                  <span>Running</span>
+                </div>
+                <div class="metric-card">
+                  <strong id="matrix-errors">0</strong>
+                  <span>Errors</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table id="matrix-table">
+                <thead>
+                  <tr>
+                    <th>Scenario</th>
+                    <th>Path</th>
+                    <th>Initial Discount</th>
+                    <th>Action</th>
+                    <th>Upgrade Invoice</th>
+                    <th>Discount On Invoice</th>
+                    <th>Next Invoice</th>
+                    <th>Discount Carried?</th>
+                  </tr>
+                </thead>
+                <tbody id="matrix-body">
+                  <tr class="placeholder-row">
+                    <td colspan="8">Run the matrix to populate the live summary table.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script src="/js/app.js"></script>
+  </body>
+</html>

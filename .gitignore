@@ -1,0 +1,6 @@
+.env
+catalog.json
+scenario-store.json
+scenario-store.json.tmp
+node_modules
+npm-debug.log*
