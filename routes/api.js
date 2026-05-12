@@ -4,148 +4,27 @@ const fs = require('fs');
 const path = require('path');
 const util = require('util');
 const { stripe, getCatalog } = require('../config');
+const {
+  ACTION_DEFS,
+  COUPON_DEFS,
+  COUPON_KEYS,
+  PATH_DEFS,
+  PRICE_DEFS,
+  PRICE_KEYS,
+  listAllScenarioDefinitions,
+  normalizeScenarioInput,
+} = require('../scenarios');
 
 const router = express.Router();
 
 const DAY_IN_SECONDS = 24 * 60 * 60;
 const PRORATION_ADVANCE_DAYS = 15;
 const DEMO_TAG = 'billing-discounts';
-const PRICE_KEYS = ['basic-monthly', 'pro-monthly', 'basic-yearly'];
-const COUPON_KEYS = ['D1', 'D2', 'D3', 'D4'];
 const DEFAULT_TEST_PAYMENT_METHOD = 'pm_card_us';
 const DEFAULT_CUSTOMER_COUNTRY = 'SG';
 const THIRTY_DAY_MONTHS_UTC = new Set([3, 5, 8, 10]);
 const SCENARIO_STORE_PATH = path.join(__dirname, '..', 'scenario-store.json');
 const SCENARIO_STORE_TMP_PATH = `${SCENARIO_STORE_PATH}.tmp`;
-
-const ACTION_ORDER = {
-  inherit: 1,
-  same: 2,
-  replace: 3,
-  remove: 4,
-};
-
-const CANONICAL_REPLACEMENTS = {
-  D1: 'D3',
-  D2: 'D4',
-  D3: 'D1',
-  D4: 'D2',
-};
-
-const PRICE_DEFS = {
-  'basic-monthly': {
-    key: 'basic-monthly',
-    code: 'P1',
-    name: 'Basic Monthly',
-    amount: 10000,
-    currency: 'usd',
-    interval: 'month',
-    label: 'Basic Monthly ($100/mo)',
-  },
-  'pro-monthly': {
-    key: 'pro-monthly',
-    code: 'P2',
-    name: 'Pro Monthly',
-    amount: 15000,
-    currency: 'usd',
-    interval: 'month',
-    label: 'Pro Monthly ($150/mo)',
-  },
-  'basic-yearly': {
-    key: 'basic-yearly',
-    code: 'P3',
-    name: 'Basic Yearly',
-    amount: 100000,
-    currency: 'usd',
-    interval: 'year',
-    label: 'Basic Yearly ($1000/yr)',
-  },
-};
-
-const COUPON_DEFS = {
-  D1: {
-    code: 'D1',
-    name: 'Duration-month-flat',
-    label: 'D1 — $20 off for 3 calendar months',
-    short_label: 'D1 $20 / 3mo',
-    value_label: '$20 off',
-    amount_off: 2000,
-    tracking_type: 'duration_months',
-    duration_in_months: 3,
-  },
-  D2: {
-    code: 'D2',
-    name: 'Duration-month-pct',
-    label: 'D2 — 20% off for 3 calendar months',
-    short_label: 'D2 20% / 3mo',
-    value_label: '20% off',
-    percent_off: 20,
-    tracking_type: 'duration_months',
-    duration_in_months: 3,
-  },
-  D3: {
-    code: 'D3',
-    name: 'Service-period-flat',
-    label: 'D3 — $20 off for 3 service periods',
-    short_label: 'D3 $20 / 3 cycles',
-    value_label: '$20 off',
-    amount_off: 2000,
-    tracking_type: 'service_period',
-    duration_in_months: 3,
-  },
-  D4: {
-    code: 'D4',
-    name: 'Service-period-pct',
-    label: 'D4 — 20% off for 3 service periods',
-    short_label: 'D4 20% / 3 cycles',
-    value_label: '20% off',
-    percent_off: 20,
-    tracking_type: 'service_period',
-    duration_in_months: 3,
-  },
-};
-
-const PATH_DEFS = {
-  A: {
-    code: 'A',
-    short_label: 'M→M',
-    label: 'A: Basic Monthly → Pro Monthly',
-    initial_plan_key: 'basic-monthly',
-    upgraded_plan_key: 'pro-monthly',
-    billing_note: 'No billing anchor reset.',
-  },
-  B: {
-    code: 'B',
-    short_label: 'M→Y',
-    label: 'B: Basic Monthly → Basic Yearly',
-    initial_plan_key: 'basic-monthly',
-    upgraded_plan_key: 'basic-yearly',
-    billing_note: 'Billing anchor resets to now.',
-  },
-};
-
-const ACTION_DEFS = {
-  inherit: {
-    key: 'inherit',
-    label: 'Inherit (omit discounts)',
-    short_label: 'Inherit',
-  },
-  same: {
-    key: 'same',
-    label: 'Keep same discount',
-    short_label: 'Same',
-  },
-  replace: {
-    key: 'replace',
-    label: 'Replace with another discount',
-    short_label: 'Replace',
-  },
-  remove: {
-    key: 'remove',
-    label: 'Remove discounts',
-    short_label: 'Remove',
-  },
-};
 
 const buildDefaultCleanupState = () => ({
   status: 'not_requested',
@@ -328,121 +207,12 @@ const buildUiConfig = (catalog, catalogError = null) => {
     })),
     upgrade_paths: Object.values(PATH_DEFS),
     discount_actions: Object.values(ACTION_DEFS),
-    all_scenarios: generateAllScenarioCombinations(),
+    all_scenarios: listAllScenarioDefinitions(),
   };
 };
-
-function generateAllScenarioCombinations() {
-  const scenarios = [];
-
-  for (const upgradePath of Object.keys(PATH_DEFS)) {
-    for (const couponCode of COUPON_KEYS) {
-      scenarios.push({
-        scenario_code: `${upgradePath}-${couponCode}-1`,
-        initial_discount: couponCode,
-        upgrade_path: upgradePath,
-        discount_action: 'inherit',
-        replace_with: null,
-      });
-      scenarios.push({
-        scenario_code: `${upgradePath}-${couponCode}-2`,
-        initial_discount: couponCode,
-        upgrade_path: upgradePath,
-        discount_action: 'same',
-        replace_with: null,
-      });
-      scenarios.push({
-        scenario_code: `${upgradePath}-${couponCode}-3`,
-        initial_discount: couponCode,
-        upgrade_path: upgradePath,
-        discount_action: 'replace',
-        replace_with: CANONICAL_REPLACEMENTS[couponCode],
-      });
-      scenarios.push({
-        scenario_code: `${upgradePath}-${couponCode}-4`,
-        initial_discount: couponCode,
-        upgrade_path: upgradePath,
-        discount_action: 'remove',
-        replace_with: null,
-      });
-    }
-  }
-
-  return scenarios;
-}
 
 const generateScenarioId = () =>
   `sc_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`;
-
-const normalizeScenarioInput = (body = {}) => {
-  const initial_discount = body.initial_discount || 'none';
-  const upgrade_path = body.upgrade_path || 'A';
-  const discount_action = body.discount_action || 'inherit';
-  const replace_with = body.replace_with || null;
-
-  if (initial_discount !== 'none' && !COUPON_DEFS[initial_discount]) {
-    throw new Error(`Unsupported initial_discount "${initial_discount}"`);
-  }
-
-  if (!PATH_DEFS[upgrade_path]) {
-    throw new Error(`Unsupported upgrade_path "${upgrade_path}"`);
-  }
-
-  if (!ACTION_DEFS[discount_action]) {
-    throw new Error(`Unsupported discount_action "${discount_action}"`);
-  }
-
-  if (discount_action === 'same' && initial_discount === 'none') {
-    throw new Error('discount_action "same" requires an initial discount');
-  }
-
-  if (discount_action === 'replace' && !COUPON_DEFS[replace_with]) {
-    throw new Error('discount_action "replace" requires a valid replace_with coupon');
-  }
-
-  const scenario_code =
-    typeof body.scenario_code === 'string' && body.scenario_code.trim()
-      ? body.scenario_code.trim()
-      : buildScenarioCode({
-          initial_discount,
-          upgrade_path,
-          discount_action,
-          replace_with,
-        });
-
-  return {
-    initial_discount,
-    upgrade_path,
-    discount_action,
-    replace_with,
-    scenario_code,
-  };
-};
-
-const buildScenarioCode = ({
-  initial_discount,
-  upgrade_path,
-  discount_action,
-  replace_with,
-}) => {
-  if (initial_discount !== 'none' && ACTION_ORDER[discount_action]) {
-    if (
-      discount_action !== 'replace' ||
-      CANONICAL_REPLACEMENTS[initial_discount] === replace_with
-    ) {
-      return `${upgrade_path}-${initial_discount}-${ACTION_ORDER[discount_action]}`;
-    }
-  }
-
-  const segments = [
-    upgrade_path,
-    initial_discount,
-    discount_action,
-    replace_with || 'none',
-  ];
-
-  return `CUSTOM-${segments.join('-')}`;
-};
 
 const getCouponId = (catalog, couponCode) => {
   const couponId = catalog?.coupons?.[couponCode];
