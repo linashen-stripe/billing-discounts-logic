@@ -6,9 +6,13 @@ const state = {
   lastScenarioRecord: null,
   selectedScenarioId: null,
   matrixRows: [],
+  runtimeMode: 'default',
+  runtimeSecretKey: '',
+  appliedRuntimeSignature: null,
 };
 
 const SELECTED_SCENARIO_STORAGE_KEY = 'billing-discounts.selected-scenario-id';
+const LOCAL_RECORD_CACHE_PREFIX = 'billing-discounts.cached-records.v1';
 
 const DEFAULT_FORM = {
   initial_discount: 'D1',
@@ -59,6 +63,71 @@ const persistScenarioId = (scenarioId) => {
   } catch {
     // Ignore storage failures in restricted browser contexts.
   }
+};
+
+const cloneJson = (value) => JSON.parse(JSON.stringify(value));
+
+const getRuntimeSignature = (payload) =>
+  JSON.stringify(payload || buildRuntimeAuthPayload());
+
+const getRecordCacheStorageKey = (namespace) =>
+  `${LOCAL_RECORD_CACHE_PREFIX}.${namespace || 'default'}`;
+
+const readLocalRecordCache = (namespace) => {
+  try {
+    const raw = window.localStorage.getItem(getRecordCacheStorageKey(namespace));
+    if (!raw) return [];
+
+    const parsed = JSON.parse(raw);
+    const records = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.records)
+        ? parsed.records
+        : [];
+
+    return records.filter((record) => record && typeof record.scenario_code === 'string');
+  } catch {
+    return [];
+  }
+};
+
+const writeLocalRecordCache = (namespace, records) => {
+  try {
+    window.localStorage.setItem(
+      getRecordCacheStorageKey(namespace),
+      JSON.stringify({
+        version: 1,
+        updated_at: new Date().toISOString(),
+        records,
+      })
+    );
+  } catch {
+    // Ignore local cache write failures.
+  }
+};
+
+const getActiveCacheNamespace = () =>
+  state.config?.runtime?.cache_namespace || state.runtimeMode || 'default';
+
+const persistScenarioRecord = (record) => {
+  if (!record?.scenario_code) return;
+
+  const namespace =
+    record.runtime?.cache_namespace || getActiveCacheNamespace();
+  const existing = readLocalRecordCache(namespace);
+  const byScenarioCode = new Map(
+    existing.map((entry) => [entry.scenario_code, entry])
+  );
+  const nextRecord = cloneJson(record);
+
+  byScenarioCode.set(nextRecord.scenario_code, nextRecord);
+
+  writeLocalRecordCache(
+    namespace,
+    Array.from(byScenarioCode.values()).sort((left, right) =>
+      String(right.updated_at || '').localeCompare(String(left.updated_at || ''))
+    )
+  );
 };
 
 const formatCurrency = (amount, currency = 'usd') => {
@@ -791,7 +860,15 @@ const resolveErrorMessage = (data, status) => {
 async function requestJson(url, options = {}, allowAnyStatus = false) {
   const response = await fetch(url, options);
   const text = await response.text();
-  const data = text ? JSON.parse(text) : null;
+  let data = null;
+
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
 
   if (!allowAnyStatus && !response.ok) {
     const error = new Error(resolveErrorMessage(data, response.status));
@@ -805,6 +882,84 @@ async function requestJson(url, options = {}, allowAnyStatus = false) {
     status: response.status,
     data,
   };
+}
+
+function showRuntimeError(message) {
+  const node = byId('runtime-error');
+  node.textContent = message;
+  node.classList.remove('is-hidden');
+}
+
+function clearRuntimeError() {
+  const node = byId('runtime-error');
+  node.textContent = '';
+  node.classList.add('is-hidden');
+}
+
+function readRuntimeMode() {
+  return (
+    document.querySelector('input[name="runtime_mode"]:checked')?.value ||
+    state.runtimeMode ||
+    'default'
+  );
+}
+
+function buildRuntimeAuthPayload() {
+  const mode = readRuntimeMode();
+
+  return mode === 'custom'
+    ? {
+        mode,
+        secret_key: (byId('runtime-secret-key')?.value || state.runtimeSecretKey || '').trim(),
+      }
+    : { mode };
+}
+
+function renderRuntimeControls() {
+  const runtimeModeOptions = [
+    {
+      value: 'default',
+      title: 'Default Demo Account',
+      description: 'Use the server-side key and catalog for live runs.',
+    },
+    {
+      value: 'custom',
+      title: 'Bring Your Own Key',
+      description: 'Run scenarios against your own Stripe test account.',
+    },
+    {
+      value: 'sample',
+      title: 'Bundled Samples',
+      description: 'Inspect cached sample results without hitting Stripe.',
+    },
+  ];
+
+  byId('runtime-mode-options').innerHTML = runtimeModeOptions
+    .map((option) =>
+      buildChoiceOption({
+        name: 'runtime_mode',
+        value: option.value,
+        title: option.title,
+        description: option.description,
+        checked: option.value === state.runtimeMode,
+      })
+    )
+    .join('');
+
+  byId('runtime-secret-key').value = state.runtimeSecretKey;
+  syncRuntimeSecretVisibility();
+}
+
+function syncRuntimeSecretVisibility() {
+  state.runtimeMode = readRuntimeMode();
+  const secretWrap = byId('runtime-secret-wrap');
+  const secretInput = byId('runtime-secret-key');
+  const showSecret = state.runtimeMode === 'custom';
+
+  secretWrap.classList.toggle('is-hidden', !showSecret);
+  if (!showSecret) {
+    secretInput.blur();
+  }
 }
 
 function buildChoiceOption({ name, value, title, description, checked }) {
@@ -917,15 +1072,26 @@ function renderCatalogSummary() {
 function renderRuntimeStatus() {
   const runtimePill = byId('runtime-pill');
   const catalogPill = byId('catalog-pill');
+  const spcPill = byId('spc-pill');
   const runtime = state.config.runtime;
 
+  if (runtime.mode === 'sample') {
+    runtimePill.textContent = 'Bundled sample mode';
+    runtimePill.className = 'pill is-warn';
+    catalogPill.textContent = `${state.config.bundled_scenario_count} bundled sample summaries`;
+    catalogPill.className = 'pill is-good';
+    spcPill.textContent = 'SPC check skipped';
+    spcPill.className = 'pill';
+    return;
+  }
+
   runtimePill.textContent = runtime.has_stripe_key
-    ? 'Stripe key configured'
-    : 'Missing STRIPE_SECRET_KEY';
+    ? runtime.label || 'Stripe key configured'
+    : 'Missing Stripe key';
   runtimePill.className = `pill ${runtime.has_stripe_key ? 'is-good' : 'is-bad'}`;
 
   if (runtime.catalog_ready) {
-    catalogPill.textContent = 'Catalog ready';
+    catalogPill.textContent = `Catalog ready · ${runtime.catalog_source || 'live'}`;
     catalogPill.className = 'pill is-good';
   } else if (runtime.catalog_error) {
     catalogPill.textContent = `Catalog issue: ${runtime.catalog_error}`;
@@ -936,6 +1102,17 @@ function renderRuntimeStatus() {
       ...(runtime.missing_coupons || []),
     ].join(', ')}`;
     catalogPill.className = 'pill is-warn';
+  }
+
+  if (runtime.spc_access === 'confirmed') {
+    spcPill.textContent = 'SPC access confirmed';
+    spcPill.className = 'pill is-good';
+  } else if (runtime.spc_access === 'blocked') {
+    spcPill.textContent = 'SPC access blocked';
+    spcPill.className = 'pill is-bad';
+  } else {
+    spcPill.textContent = 'SPC access unknown';
+    spcPill.className = 'pill is-warn';
   }
 }
 
@@ -1200,14 +1377,30 @@ function syncButtons() {
   const cleanupFinished =
     selectedRecord?.cleanup?.status === 'completed' ||
     selectedRecord?.cleanup?.status === 'completed_with_errors';
+  const runtimeMode = readRuntimeMode();
+  const hasCustomKey = Boolean(
+    (byId('runtime-secret-key')?.value || state.runtimeSecretKey || '').trim()
+  );
+  const runtimeDirty =
+    Boolean(state.config) &&
+    getRuntimeSignature() !== state.appliedRuntimeSignature;
 
   byId('run-button').disabled =
-    !state.config?.can_run || state.isRunningSingle || state.isRunningAll;
+    !state.config?.can_run || state.isRunningSingle || state.isRunningAll || runtimeDirty;
   byId('run-all-button').disabled =
-    !state.config?.can_run || state.isRunningSingle || state.isRunningAll;
+    !state.config?.can_run || state.isRunningSingle || state.isRunningAll || runtimeDirty;
   byId('cleanup-button').disabled =
     !selectedRecord?.scenario_id || cleanupFinished || state.isRunningSingle || state.isRunningAll;
   byId('copy-csv-button').disabled = !hasResults;
+  byId('apply-runtime-button').disabled =
+    state.isRunningSingle ||
+    state.isRunningAll ||
+    (runtimeMode === 'custom' && !hasCustomKey);
+  byId('setup-runtime-button').disabled =
+    state.isRunningSingle ||
+    state.isRunningAll ||
+    runtimeMode === 'sample' ||
+    (runtimeMode === 'custom' && !hasCustomKey);
   updateLoadLastRunButton();
 }
 
@@ -1584,6 +1777,27 @@ function renderTimeline(record) {
   const node = byId('timeline');
 
   if (!record?.steps?.length) {
+    if (record?.summary) {
+      node.innerHTML = `
+        <article class="timeline-step">
+          <div class="timeline-index">--</div>
+          <div class="timeline-content">
+            <h3>No live step trace available</h3>
+            <div class="timeline-body">
+              <p class="summary-note">
+                ${
+                  record.record_source === 'sample'
+                    ? 'Bundled samples only include the scenario summary and matrix output.'
+                    : 'This cached record does not include the original step-by-step trace.'
+                }
+              </p>
+            </div>
+          </div>
+        </article>
+      `;
+      return;
+    }
+
     node.innerHTML = '';
     return;
   }
@@ -1618,6 +1832,7 @@ function renderScenarioRecord(record) {
   state.selectedScenarioId = record.scenario_id;
   persistScenarioId(record.scenario_id);
   byId('view-title').textContent = `Scenario View · ${record.scenario_code || record.scenario_id}`;
+  const recordSource = record.record_source || record.runtime?.record_source || 'live';
 
   if (record.status === 'running' || record.status === 'queued') {
     setProgress({
@@ -1629,12 +1844,21 @@ function renderScenarioRecord(record) {
       'Live updates are fetched from the server as the Stripe test clock advances.';
   } else if (record.status === 'completed') {
     setProgress({
-      label: `Completed ${record.scenario_code}`,
+      label:
+        recordSource === 'sample'
+          ? `Loaded bundled sample ${record.scenario_code}`
+          : recordSource === 'local'
+            ? `Loaded cached ${record.scenario_code}`
+            : `Completed ${record.scenario_code}`,
       percent: 100,
       spinning: false,
     });
     byId('run-status').textContent =
-      'The full scenario completed. Use the timeline to inspect each API call and invoice transition.';
+      recordSource === 'sample'
+        ? 'Showing a bundled sample summary. Run the scenario live with a Stripe key to capture a fresh step-by-step timeline.'
+        : recordSource === 'local'
+          ? 'Showing a browser-cached scenario record from an earlier live run.'
+          : 'The full scenario completed. Use the timeline to inspect each API call and invoice transition.';
   } else if (record.status === 'failed') {
     setProgress({
       label: `Failed ${record.scenario_code || record.scenario_id}`,
@@ -1875,95 +2099,125 @@ function prepareMatrixRows() {
 }
 
 function hydrateMatrixRowsFromCache() {
-  const cachedScenarios = Array.isArray(state.config?.cached_scenarios)
-    ? state.config.cached_scenarios
-    : [];
-  const ignoredCount = Number(state.config?.cache?.ignored_scenario_count || 0);
+  const runtimeMode = state.config?.runtime?.mode || 'default';
+  const bundledScenarios =
+    runtimeMode === 'sample' || runtimeMode === 'default'
+      ? Array.isArray(state.config?.bundled_scenarios)
+        ? state.config.bundled_scenarios
+        : []
+      : [];
+  const localRecords = readLocalRecordCache(getActiveCacheNamespace());
 
-  if (!cachedScenarios.length) {
-    if (ignoredCount > 0) {
-      byId('matrix-status').textContent = `Ignored ${ignoredCount} incompatible cached scenario results. Rerun scenarios to rebuild the cache for the current app behavior.`;
-    }
-    return;
-  }
-
-  const cachedByCode = new Map(
-    cachedScenarios.map((scenario) => [scenario.scenario_code, scenario])
+  const bundledByCode = new Map(
+    bundledScenarios.map((scenario) => [
+      scenario.scenario_code,
+      { ...cloneJson(scenario), record_source: 'sample' },
+    ])
+  );
+  const localByCode = new Map(
+    localRecords.map((record) => [
+      record.scenario_code,
+      { ...cloneJson(record), record_source: 'local' },
+    ])
   );
 
   state.matrixRows = state.matrixRows.map((row) => {
-    const cachedRecord = cachedByCode.get(row.scenario_code);
+    const bundledRecord = bundledByCode.get(row.scenario_code);
+    const localRecord = localByCode.get(row.scenario_code);
+    const record = localRecord || bundledRecord;
 
-    if (!cachedRecord) {
+    if (!record) {
       return row;
     }
 
     return {
       ...row,
-      status: cachedRecord.status === 'failed' ? 'error' : 'done',
-      record: cachedRecord,
-      errorMessage: cachedRecord.error?.message || null,
-      source: 'cache',
+      status: record.status === 'failed' ? 'error' : 'done',
+      record,
+      errorMessage: record.error?.message || null,
+      source: localRecord ? 'local' : 'sample',
     };
   });
 
   renderMatrixTable();
-  byId('matrix-status').textContent = `Loaded ${cachedScenarios.length} cached scenario results from ${formatDateTime(
-    state.config.cached_scenarios_updated_at
-  )}.${ignoredCount > 0 ? ` Ignored ${ignoredCount} incompatible cached results from an older run schema.` : ''} Click any upgrade invoice amount to inspect the saved calculation, or rerun a scenario to refresh it.`;
-}
 
-async function pollScenarioUntilDone(scenarioId) {
-  const pollToken = ++state.activePollToken;
-
-  while (pollToken === state.activePollToken) {
-    const { data } = await requestJson(`/api/scenarios/${scenarioId}`, {}, true);
-
-    if (!data) {
-      throw new Error('Scenario poll returned no data');
-    }
-
-    renderScenarioRecord(data);
-
-    if (data.status === 'completed' || data.status === 'failed') {
-      state.isRunningSingle = false;
-      syncButtons();
-      return;
-    }
-
-    await delay(1000);
+  if (runtimeMode === 'sample') {
+    byId('matrix-status').textContent = `Loaded ${bundledScenarios.length} bundled sample summaries from ${formatDateTime(
+      state.config.bundled_scenarios_updated_at
+    )}. Run the app against a live Stripe key to replace them with fresh account-specific results.`;
+    return;
   }
+
+  if (localRecords.length && bundledScenarios.length) {
+    byId('matrix-status').textContent = `Loaded ${localRecords.length} browser-cached live runs for this runtime and ${bundledScenarios.length} bundled sample fallbacks.`;
+    return;
+  }
+
+  if (localRecords.length) {
+    byId('matrix-status').textContent = `Loaded ${localRecords.length} browser-cached live runs for this runtime.`;
+    return;
+  }
+
+  if (bundledScenarios.length) {
+    byId('matrix-status').textContent = `Loaded ${bundledScenarios.length} bundled sample summaries. Run a scenario to replace a row with fresh live output.`;
+    return;
+  }
+
+  byId('matrix-status').textContent =
+    'No cached runs are available for this runtime yet. Run a scenario to populate the matrix.';
 }
 
 async function handleRunScenario(event) {
   event.preventDefault();
   clearFormError();
+  clearRuntimeError();
   setActiveView('single');
 
   const payload = readScenarioForm();
   state.isRunningSingle = true;
   syncButtons();
-  byId('run-status').textContent = 'Starting scenario run…';
-  setProgress({ label: 'Starting scenario…', percent: 4, spinning: true });
+  byId('run-status').textContent =
+    'Running scenario live. Vercel waits for the full Stripe flow, so this can take several seconds.';
+  setProgress({ label: 'Running scenario…', percent: 12, spinning: true });
 
   try {
-    const { data } = await requestJson(
+    const { ok, data } = await requestJson(
       '/api/scenarios/run',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, async: true }),
+        body: JSON.stringify({
+          ...payload,
+          runtime_auth: buildRuntimeAuthPayload(),
+        }),
       },
       true
     );
 
+    if (!ok) {
+      if (data?.scenario_id) {
+        data.record_source = 'live';
+        renderScenarioRecord(data);
+        persistScenarioRecord(data);
+        return;
+      }
+
+      throw new Error(resolveErrorMessage(data, 400));
+    }
+
+    if (!data?.scenario_id) {
+      throw new Error('Scenario response did not include a scenario record.');
+    }
+
+    data.record_source = 'live';
     renderScenarioRecord(data);
-    await pollScenarioUntilDone(data.scenario_id);
+    persistScenarioRecord(data);
   } catch (error) {
     state.isRunningSingle = false;
-    setProgress({ label: 'Scenario failed to start', percent: 100, spinning: false });
+    setProgress({ label: 'Scenario failed', percent: 100, spinning: false });
     showFormError(error.message);
   } finally {
+    state.isRunningSingle = false;
     syncButtons();
   }
 }
@@ -1974,6 +2228,7 @@ function findMatrixRowByScenarioId(scenarioId) {
 
 async function handleCleanupSelected() {
   clearFormError();
+  clearRuntimeError();
   const selectedRecord = getSelectedRecord();
 
   if (!selectedRecord?.scenario_id) {
@@ -1983,21 +2238,37 @@ async function handleCleanupSelected() {
 
   try {
     const { data } = await requestJson(
-      `/api/scenarios/${selectedRecord.scenario_id}`,
-      { method: 'DELETE' },
+      '/api/scenarios/cleanup',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          runtime_auth: buildRuntimeAuthPayload(),
+          record: selectedRecord,
+        }),
+      },
       true
     );
 
-    if (data?.cleanup) {
-      selectedRecord.cleanup = data.cleanup;
-      const matrixRow = findMatrixRowByScenarioId(selectedRecord.scenario_id);
-      if (matrixRow?.record) {
-        matrixRow.record.cleanup = data.cleanup;
+    if (data?.record?.scenario_id) {
+      data.record.record_source = 'local';
+      persistScenarioRecord(data.record);
+      renderScenarioRecord(data.record);
+      const matrixRow = findMatrixRowByScenarioId(data.record.scenario_id);
+      if (matrixRow) {
+        matrixRow.record = data.record;
+        matrixRow.source = 'local';
       }
+      renderMatrixTable();
+      return;
     }
 
-    renderScenarioRecord(selectedRecord);
-    renderMatrixTable();
+    if (data?.cleanup) {
+      selectedRecord.cleanup = data.cleanup;
+      persistScenarioRecord(selectedRecord);
+      renderScenarioRecord(selectedRecord);
+      renderMatrixTable();
+    }
   } catch (error) {
     showFormError(error.message);
   }
@@ -2057,6 +2328,7 @@ async function handleCopyCsv() {
 
 async function handleRunAll() {
   clearFormError();
+  clearRuntimeError();
   setActiveView('matrix');
   state.activePollToken += 1;
   state.isRunningAll = true;
@@ -2067,6 +2339,7 @@ async function handleRunAll() {
     'The matrix runner is executing scenarios sequentially to avoid overlapping test clocks.';
 
   const autoCleanup = byId('auto_cleanup_all').checked;
+  const runtimeAuth = buildRuntimeAuthPayload();
 
   for (let index = 0; index < state.matrixRows.length; index += 1) {
     const row = state.matrixRows[index];
@@ -2085,12 +2358,15 @@ async function handleRunAll() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(row),
+          body: JSON.stringify({
+            ...row,
+            runtime_auth: runtimeAuth,
+          }),
         },
         true
       );
 
-      row.record = data;
+      row.record = data ? { ...data, record_source: 'live' } : null;
       row.source = 'live';
 
       if (!ok || data.status === 'failed') {
@@ -2099,15 +2375,30 @@ async function handleRunAll() {
       } else {
         row.status = 'done';
         row.errorMessage = null;
+        persistScenarioRecord(row.record);
 
         if (autoCleanup && data?.scenario_id) {
           const cleanupResponse = await requestJson(
-            `/api/scenarios/${data.scenario_id}`,
-            { method: 'DELETE' },
+            '/api/scenarios/cleanup',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                runtime_auth: runtimeAuth,
+                record: row.record,
+              }),
+            },
             true
           );
-          if (cleanupResponse.data?.cleanup) {
+          if (cleanupResponse.data?.record) {
+            row.record = {
+              ...cleanupResponse.data.record,
+              record_source: 'local',
+            };
+            persistScenarioRecord(row.record);
+          } else if (cleanupResponse.data?.cleanup) {
             row.record.cleanup = cleanupResponse.data.cleanup;
+            persistScenarioRecord(row.record);
           }
         }
       }
@@ -2137,17 +2428,6 @@ async function handleRunAll() {
 async function ensureFullScenarioRecord(row) {
   if (!row?.record?.scenario_id) {
     return null;
-  }
-
-  if (Array.isArray(row.record.steps) && row.record.steps.length > 0) {
-    return row.record;
-  }
-
-  const { data } = await requestJson(`/api/scenarios/${row.record.scenario_id}`, {}, true);
-
-  if (data?.scenario_id) {
-    row.record = data;
-    row.errorMessage = data.error?.message || row.errorMessage || null;
   }
 
   return row.record;
@@ -2187,7 +2467,10 @@ async function restoreScenarioViewFromCache() {
 
   await loadCachedScenarioIntoView(row, {
     syncForm: true,
-    note: `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
+    note:
+      row.source === 'sample'
+        ? `Showing bundled sample ${row.record.scenario_code}. Run it live only if you want fresh account-specific output.`
+        : `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
   });
 }
 
@@ -2306,7 +2589,10 @@ async function openMatrixScenarioInView(row) {
 
   await loadCachedScenarioIntoView(row, {
     syncForm: true,
-    note: `Loaded cached ${row.record.scenario_code} into Scenario View.`,
+    note:
+      row.source === 'sample'
+        ? `Loaded bundled sample ${row.record.scenario_code} into Scenario View.`
+        : `Loaded cached ${row.record.scenario_code} into Scenario View.`,
   });
 }
 
@@ -2341,33 +2627,97 @@ async function handleLoadLastRun() {
   }
 
   await loadCachedScenarioIntoView(row, {
-    note: `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
+    note:
+      row.source === 'sample'
+        ? `Showing bundled sample ${row.record.scenario_code}.`
+        : `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
   });
 }
 
-async function loadConfig() {
-  const { data } = await requestJson('/api/config');
+async function loadConfig({ setupCatalog = false } = {}) {
+  const currentForm = state.config ? readScenarioForm() : DEFAULT_FORM;
+  const { data } = await requestJson('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      runtime_auth: buildRuntimeAuthPayload(),
+      setup_catalog: setupCatalog,
+    }),
+  });
+
   state.config = data;
+  state.runtimeMode = data.runtime?.mode || state.runtimeMode;
+  state.appliedRuntimeSignature = getRuntimeSignature();
+  renderRuntimeControls();
   renderRuntimeStatus();
   renderCatalogSummary();
   renderConfiguratorOptions();
+  applyScenarioConfigToForm(currentForm);
   prepareMatrixRows();
   hydrateMatrixRowsFromCache();
   await restoreScenarioViewFromCache();
 
-  if (!state.config.can_run) {
+  if (!state.config.can_run && state.config.runtime?.mode !== 'sample') {
     showFormError(
       state.config.runtime.catalog_error ||
         'Stripe runtime is not ready yet. Check the key and catalog status above.'
     );
+  } else {
+    clearFormError();
   }
 
   syncButtons();
 }
 
+async function handleApplyRuntime() {
+  clearRuntimeError();
+  clearFormError();
+
+  state.runtimeMode = readRuntimeMode();
+  state.runtimeSecretKey = byId('runtime-secret-key').value;
+  syncRuntimeSecretVisibility();
+
+  try {
+    await loadConfig({ setupCatalog: false });
+  } catch (error) {
+    showRuntimeError(error.message);
+  } finally {
+    syncButtons();
+  }
+}
+
+async function handleSetupRuntime() {
+  clearRuntimeError();
+  clearFormError();
+
+  state.runtimeMode = readRuntimeMode();
+  state.runtimeSecretKey = byId('runtime-secret-key').value;
+  syncRuntimeSecretVisibility();
+
+  try {
+    await loadConfig({ setupCatalog: true });
+    byId('run-status').textContent =
+      'Runtime setup completed. If SPC access is available, the demo catalog is now ready for live runs.';
+  } catch (error) {
+    showRuntimeError(error.message);
+  } finally {
+    syncButtons();
+  }
+}
+
 function bindEvents() {
   byId('scenario-form').addEventListener('submit', handleRunScenario);
   byId('scenario-form').addEventListener('change', syncReplaceVisibility);
+  byId('runtime-mode-options').addEventListener('change', () => {
+    syncRuntimeSecretVisibility();
+    syncButtons();
+  });
+  byId('runtime-secret-key').addEventListener('input', (event) => {
+    state.runtimeSecretKey = event.target.value;
+    syncButtons();
+  });
+  byId('apply-runtime-button').addEventListener('click', handleApplyRuntime);
+  byId('setup-runtime-button').addEventListener('click', handleSetupRuntime);
   byId('discount-action-info-button').addEventListener('click', openActionInfoModal);
   byId('run-all-button').addEventListener('click', handleRunAll);
   byId('load-last-run-button').addEventListener('click', handleLoadLastRun);
@@ -2402,6 +2752,7 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  renderRuntimeControls();
 
   try {
     await loadConfig();

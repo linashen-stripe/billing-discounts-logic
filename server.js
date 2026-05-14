@@ -1,32 +1,11 @@
-const express = require('express');
-const path = require('path');
-const { HOST, PORT, getCatalog } = require('./config');
-
-const app = express();
-const staticDir = path.join(__dirname, 'public');
-
-app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
-app.use(
-  express.static(staticDir, {
-    etag: false,
-    lastModified: false,
-    setHeaders: (res) => {
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-    },
-  })
-);
-app.use('/api', require('./routes/api'));
-
-app.get('/health', (req, res) => {
-  res.json({ ok: true });
-});
+const app = require('./app');
+const { HOST, PORT } = require('./config');
+const { resolveRuntimeContext } = require('./lib/runtime-auth');
 
 app.listen(PORT, HOST, async () => {
   try {
-    const catalog = await getCatalog();
+    const runtimeContext = await resolveRuntimeContext();
+    const catalog = runtimeContext.catalog || { prices: {}, coupons: {} };
     console.log(
       '📦 Catalog loaded:',
       Object.keys(catalog.prices || {}).length,

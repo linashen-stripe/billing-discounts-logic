@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Billing Discounts Logic</title>
-    <link rel="stylesheet" href="/css/styles.css?v=20260514i" />
+    <link rel="stylesheet" href="/css/styles.css?v=20260514j" />
   </head>
   <body>
     <div class="app-shell">
@@ -24,7 +24,50 @@
           <div class="status-strip">
             <span class="pill" id="runtime-pill">Loading runtime…</span>
             <span class="pill" id="catalog-pill">Checking catalog…</span>
+            <span class="pill" id="spc-pill">Checking SPC…</span>
           </div>
+        </section>
+
+        <section class="panel runtime-panel">
+          <div class="section-heading">
+            <span class="step-index">Env</span>
+            <div>
+              <h2>Runtime Target</h2>
+              <p>
+                Use the default demo account, switch to bundled sample results,
+                or provide your own Stripe test key and let the app verify SPC
+                access plus create the demo catalog in that account.
+              </p>
+            </div>
+          </div>
+
+          <div id="runtime-mode-options" class="choice-grid"></div>
+
+          <div class="runtime-secret-wrap is-hidden" id="runtime-secret-wrap">
+            <label for="runtime-secret-key">Stripe test secret key</label>
+            <input
+              type="password"
+              id="runtime-secret-key"
+              placeholder="sk_test_..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <p class="runtime-note">
+              Custom keys are sent to the API over HTTPS per request and are
+              not persisted on the server. Use test mode only.
+            </p>
+          </div>
+
+          <div class="button-row">
+            <button type="button" id="apply-runtime-button" class="secondary-button">
+              Apply Runtime
+            </button>
+            <button type="button" id="setup-runtime-button" class="ghost-button">
+              Verify SPC + Setup
+            </button>
+          </div>
+
+          <p class="inline-message is-hidden" id="runtime-error"></p>
         </section>
 
         <form id="scenario-form" class="panel config-panel">
@@ -246,6 +289,6 @@
       </section>
     </div>
 
-    <script src="/js/app.js?v=20260514i"></script>
+    <script src="/js/app.js?v=20260514j"></script>
   </body>
 </html>

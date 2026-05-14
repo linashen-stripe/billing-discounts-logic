@@ -114,6 +114,7 @@ pre,
 }
 
 .brand-panel,
+.runtime-panel,
 .config-panel,
 .glossary-panel,
 .topbar-panel,
@@ -316,7 +317,8 @@ pre,
 .primary-button:focus-visible,
 .secondary-button:focus-visible,
 .ghost-button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+input:focus-visible {
   outline: 2px solid rgba(15, 118, 110, 0.6);
   outline-offset: 2px;
 }
@@ -327,11 +329,37 @@ select:focus-visible {
   margin-top: 14px;
 }
 
+.runtime-secret-wrap {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.runtime-secret-wrap label {
+  font-weight: 600;
+}
+
+.runtime-secret-wrap input {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.runtime-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
 .replace-wrap label {
   font-weight: 600;
 }
 
-.replace-wrap select {
+.replace-wrap select,
+.runtime-secret-wrap input {
   width: 100%;
   padding: 12px 14px;
   border-radius: 14px;

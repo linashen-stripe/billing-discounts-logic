@@ -1,14 +1,9 @@
 const crypto = require('crypto');
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
 const util = require('util');
-const {
-  stripe,
-  getCatalog,
-  STRIPE_API_VERSION,
-  STRIPE_SECRET_KEY,
-} = require('../config');
+const { STRIPE_API_VERSION, STRIPE_SECRET_KEY } = require('../config');
+const { getCatalogDiagnostics } = require('../lib/demo-catalog');
+const { resolveRuntimeContext } = require('../lib/runtime-auth');
 const {
   ACTION_DEFS,
   COUPON_DEFS,
@@ -28,9 +23,7 @@ const DEMO_TAG = 'billing-discounts';
 const DEFAULT_TEST_PAYMENT_METHOD = 'pm_card_us';
 const DEFAULT_CUSTOMER_COUNTRY = 'SG';
 const THIRTY_DAY_MONTHS_UTC = new Set([3, 5, 8, 10]);
-const SCENARIO_SCHEMA_VERSION = '2026-03-25.preview.v2.item-replace';
-const SCENARIO_STORE_PATH = path.join(__dirname, '..', 'scenario-store.json');
-const SCENARIO_STORE_TMP_PATH = `${SCENARIO_STORE_PATH}.tmp`;
+const SCENARIO_SCHEMA_VERSION = '2026-05-14.vercel.v1';
 
 const buildDefaultCleanupState = () => ({
   status: 'not_requested',
@@ -44,97 +37,6 @@ const buildDefaultArtifacts = () => ({
   invoices: [],
   upcoming_invoice: null,
 });
-
-const normalizeScenarioRecord = (record) => {
-  if (!record || typeof record !== 'object' || typeof record.scenario_id !== 'string') {
-    return null;
-  }
-
-  const cleanup = record.cleanup && typeof record.cleanup === 'object' ? record.cleanup : {};
-  const artifacts =
-    record.artifacts && typeof record.artifacts === 'object' ? record.artifacts : {};
-
-  return {
-    ...record,
-    schema_version: record.schema_version || null,
-    scenario_code: record.scenario_code || record.scenario_id,
-    status: record.status || 'queued',
-    created_at: record.created_at || new Date().toISOString(),
-    updated_at: record.updated_at || record.created_at || new Date().toISOString(),
-    steps: Array.isArray(record.steps) ? record.steps : [],
-    cleanup: {
-      ...buildDefaultCleanupState(),
-      ...cleanup,
-      errors: Array.isArray(cleanup.errors) ? cleanup.errors : [],
-      deleted_resources: Array.isArray(cleanup.deleted_resources)
-        ? cleanup.deleted_resources
-        : [],
-    },
-    error: record.error || null,
-    summary: record.summary || null,
-    matrix_row: record.matrix_row || null,
-    test_clock_id: record.test_clock_id || null,
-    customer_id: record.customer_id || null,
-    subscription_id: record.subscription_id || null,
-    artifacts: {
-      ...buildDefaultArtifacts(),
-      ...artifacts,
-      invoices: Array.isArray(artifacts.invoices) ? artifacts.invoices : [],
-    },
-  };
-};
-
-const loadScenarioStore = () => {
-  if (!fs.existsSync(SCENARIO_STORE_PATH)) {
-    return new Map();
-  }
-
-  try {
-    const raw = JSON.parse(fs.readFileSync(SCENARIO_STORE_PATH, 'utf8'));
-    const persistedRecords = Array.isArray(raw)
-      ? raw
-      : Array.isArray(raw?.records)
-        ? raw.records
-        : [];
-
-    return new Map(
-      persistedRecords
-        .map((record) => normalizeScenarioRecord(record))
-        .filter(Boolean)
-        .map((record) => [record.scenario_id, record])
-    );
-  } catch (error) {
-    console.error('⚠️ Scenario store could not be loaded:', error.message);
-    return new Map();
-  }
-};
-
-const persistScenarioStore = (store) => {
-  const payload = {
-    version: 1,
-    updated_at: new Date().toISOString(),
-    records: Array.from(store.values()).sort((left, right) =>
-      String(left.created_at || '').localeCompare(String(right.created_at || ''))
-    ),
-  };
-
-  fs.writeFileSync(SCENARIO_STORE_TMP_PATH, JSON.stringify(payload, null, 2));
-  fs.renameSync(SCENARIO_STORE_TMP_PATH, SCENARIO_STORE_PATH);
-};
-
-const scenarioStore = loadScenarioStore();
-
-const safePersistScenarioStore = () => {
-  try {
-    persistScenarioStore(scenarioStore);
-  } catch (error) {
-    console.error('⚠️ Scenario store persist failed:', error.message);
-  }
-};
-
-if (scenarioStore.size > 0) {
-  console.log('🗂️ Loaded persisted scenarios:', scenarioStore.size);
-}
 
 const cloneJson = (value) =>
   value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -164,7 +66,7 @@ const sumBy = (items, selector) =>
   items.reduce((total, item) => total + (selector(item) || 0), 0);
 
 const reverseLookup = (entries, id) =>
-  Object.entries(entries).find(([, candidateId]) => candidateId === id)?.[0] || null;
+  Object.entries(entries || {}).find(([, candidateId]) => candidateId === id)?.[0] || null;
 
 const toIso = (seconds) =>
   typeof seconds === 'number' ? new Date(seconds * 1000).toISOString() : null;
@@ -197,15 +99,15 @@ const encodeStripeForm = (params) => {
   return form;
 };
 
-const createInvoicePreview = async (params) => {
-  if (!STRIPE_SECRET_KEY) {
-    throw new Error('STRIPE_SECRET_KEY not configured');
+const createInvoicePreview = async (secretKey, params) => {
+  if (!secretKey) {
+    throw new Error('Stripe secret key not configured for invoice preview');
   }
 
   const response = await fetch('https://api.stripe.com/v1/invoices/create_preview', {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
+      Authorization: `Bearer ${secretKey}`,
       'Stripe-Version': STRIPE_API_VERSION,
       'Content-Type': 'application/x-www-form-urlencoded',
     },
@@ -237,55 +139,25 @@ const formatClockLabel = (seconds) =>
       }) + ' UTC'
     : null;
 
-const getCatalogDiagnostics = (catalog) => {
-  const prices = catalog?.prices || {};
-  const coupons = catalog?.coupons || {};
-
-  const missing_prices = PRICE_KEYS.filter((key) => !prices[key]);
-  const missing_coupons = COUPON_KEYS.filter((key) => !coupons[key]);
-
-  return {
-    ready: missing_prices.length === 0 && missing_coupons.length === 0,
-    missing_prices,
-    missing_coupons,
-  };
-};
-
-const buildUiConfig = (catalog, catalogError = null) => {
-  const diagnostics = getCatalogDiagnostics(catalog);
-  const cachedScenarios = getCachedScenarioDigests();
-  const cacheDiagnostics = getScenarioCacheDiagnostics();
-
-  return {
-    can_run: Boolean(stripe) && diagnostics.ready,
-    runtime: {
-      has_stripe_key: Boolean(stripe),
-      catalog_ready: diagnostics.ready,
-      catalog_error: catalogError,
-      ...diagnostics,
-    },
-    catalog,
-    prices: Object.values(PRICE_DEFS).map((price) => ({
-      ...price,
-      id: catalog?.prices?.[price.key] || null,
-    })),
-    coupons: Object.values(COUPON_DEFS).map((coupon) => ({
-      ...coupon,
-      id: catalog?.coupons?.[coupon.code] || null,
-    })),
-    upgrade_paths: Object.values(PATH_DEFS),
-    discount_actions: Object.values(ACTION_DEFS),
-    all_scenarios: listAllScenarioDefinitions(),
-    cached_scenarios: cachedScenarios,
-    cached_scenario_count: cachedScenarios.length,
-    cache: cacheDiagnostics,
-    cached_scenarios_updated_at:
-      cachedScenarios.reduce((latest, scenario) => {
-        if (!scenario.updated_at) return latest;
-        return !latest || scenario.updated_at > latest ? scenario.updated_at : latest;
-      }, null),
-  };
-};
+const buildUiConfig = ({ catalog, runtime, can_run, bundledScenarioBundle }) => ({
+  can_run,
+  runtime,
+  catalog,
+  prices: Object.values(PRICE_DEFS).map((price) => ({
+    ...price,
+    id: catalog?.prices?.[price.key] || null,
+  })),
+  coupons: Object.values(COUPON_DEFS).map((coupon) => ({
+    ...coupon,
+    id: catalog?.coupons?.[coupon.code] || null,
+  })),
+  upgrade_paths: Object.values(PATH_DEFS),
+  discount_actions: Object.values(ACTION_DEFS),
+  all_scenarios: listAllScenarioDefinitions(),
+  bundled_scenarios: bundledScenarioBundle?.scenarios || [],
+  bundled_scenario_count: bundledScenarioBundle?.scenarios?.length || 0,
+  bundled_scenarios_updated_at: bundledScenarioBundle?.updated_at || null,
+});
 
 const generateScenarioId = () =>
   `sc_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`;
@@ -310,18 +182,25 @@ const getPriceId = (catalog, priceKey) => {
   return priceId;
 };
 
-const createScenarioRecord = (config) => {
-  const scenario_id = generateScenarioId();
+const createScenarioRecord = (config, runtime) => {
   const now = new Date().toISOString();
 
-  const record = {
+  return {
     schema_version: SCENARIO_SCHEMA_VERSION,
-    scenario_id,
+    scenario_id: generateScenarioId(),
     scenario_code: config.scenario_code,
     status: 'queued',
     created_at: now,
     updated_at: now,
     config,
+    runtime: {
+      mode: runtime.mode,
+      label: runtime.label,
+      account: cloneJson(runtime.account),
+      using_server_key: runtime.using_server_key,
+      cache_namespace: runtime.cache_namespace,
+      record_source: 'live',
+    },
     steps: [],
     cleanup: buildDefaultCleanupState(),
     error: null,
@@ -331,18 +210,12 @@ const createScenarioRecord = (config) => {
     customer_id: null,
     subscription_id: null,
     artifacts: buildDefaultArtifacts(),
+    record_source: 'live',
   };
-
-  scenarioStore.set(scenario_id, record);
-  safePersistScenarioStore();
-  return record;
 };
-
-const getScenarioRecord = (scenarioId) => scenarioStore.get(scenarioId);
 
 const touchScenarioRecord = (record) => {
   record.updated_at = new Date().toISOString();
-  safePersistScenarioStore();
   return record;
 };
 
@@ -363,9 +236,11 @@ const getPrimaryDiscount = (resource) => {
   }
 
   if (Array.isArray(resource.discounts)) {
-    return resource.discounts.find(
-      (discount) => discount && typeof discount === 'object'
-    ) || null;
+    return (
+      resource.discounts.find(
+        (discount) => discount && typeof discount === 'object'
+      ) || null
+    );
   }
 
   return null;
@@ -470,84 +345,6 @@ const buildInvoiceSummary = (invoice) => {
       (line) => line.amount
     ),
     line_items: lines.map(summarizeLineItem),
-  };
-};
-
-const getCachedScenarioDigests = () => {
-  const latestCompletedByCode = new Map();
-  const latestFailedByCode = new Map();
-
-  Array.from(scenarioStore.values())
-    .filter(
-      (record) =>
-        record?.scenario_code && record.schema_version === SCENARIO_SCHEMA_VERSION
-    )
-    .sort((left, right) =>
-      String(right.updated_at || '').localeCompare(String(left.updated_at || ''))
-    )
-    .forEach((record) => {
-      if (record.status === 'completed' && !latestCompletedByCode.has(record.scenario_code)) {
-        latestCompletedByCode.set(record.scenario_code, record);
-        return;
-      }
-
-      if (record.status === 'failed' && !latestFailedByCode.has(record.scenario_code)) {
-        latestFailedByCode.set(record.scenario_code, record);
-      }
-    });
-
-  return listAllScenarioDefinitions()
-    .map((scenario) => {
-      const record =
-        latestCompletedByCode.get(scenario.scenario_code) ||
-        latestFailedByCode.get(scenario.scenario_code);
-
-      if (!record) return null;
-
-      return {
-        scenario_id: record.scenario_id,
-        scenario_code: record.scenario_code,
-        status: record.status,
-        created_at: record.created_at,
-        updated_at: record.updated_at,
-        config: cloneJson(record.config),
-        summary: cloneJson(record.summary),
-        matrix_row: cloneJson(record.matrix_row),
-        cleanup: cloneJson(record.cleanup),
-        error: cloneJson(record.error),
-      };
-    })
-    .filter(Boolean);
-};
-
-const getScenarioCacheDiagnostics = () => {
-  const compatibleScenarioCodes = new Set();
-  const incompatibleScenarioCodes = new Set();
-
-  Array.from(scenarioStore.values()).forEach((record) => {
-    if (
-      !record?.scenario_code ||
-      !['completed', 'failed'].includes(record.status)
-    ) {
-      return;
-    }
-
-    if (record.schema_version === SCENARIO_SCHEMA_VERSION) {
-      compatibleScenarioCodes.add(record.scenario_code);
-      return;
-    }
-
-    incompatibleScenarioCodes.add(record.scenario_code);
-  });
-
-  const ignoredScenarioCodes = Array.from(incompatibleScenarioCodes).filter(
-    (scenarioCode) => !compatibleScenarioCodes.has(scenarioCode)
-  );
-
-  return {
-    schema_version: SCENARIO_SCHEMA_VERSION,
-    compatible_scenario_count: compatibleScenarioCodes.size,
-    ignored_scenario_count: ignoredScenarioCodes.length,
   };
 };
 
@@ -1089,7 +886,14 @@ const buildSummary = ({
   };
 };
 
-const buildMatrixRow = ({ record, config, upgradeInvoice, upcomingInvoice, outcome, afterDiscountState }) => ({
+const buildMatrixRow = ({
+  record,
+  config,
+  upgradeInvoice,
+  upcomingInvoice,
+  outcome,
+  afterDiscountState,
+}) => ({
   scenario: record.scenario_code,
   path: PATH_DEFS[config.upgrade_path].short_label,
   initial_discount:
@@ -1107,21 +911,24 @@ const buildMatrixRow = ({ record, config, upgradeInvoice, upcomingInvoice, outco
   discount_outcome_code: outcome.code,
 });
 
-const ensureRuntimeReady = (catalog) => {
-  if (!stripe) {
-    throw new Error('STRIPE_SECRET_KEY not configured');
+const ensureRuntimeReady = (catalog, runtime) => {
+  if (!runtime?.has_stripe_key) {
+    throw new Error(runtime?.catalog_error || 'Stripe secret key not configured');
   }
 
   const diagnostics = getCatalogDiagnostics(catalog);
 
   if (!diagnostics.ready) {
     throw new Error(
-      `Catalog missing demo IDs. Missing prices: ${diagnostics.missing_prices.join(', ') || 'none'}, missing coupons: ${diagnostics.missing_coupons.join(', ') || 'none'}`
+      runtime?.catalog_error ||
+        `Catalog missing demo IDs. Missing prices: ${
+          diagnostics.missing_prices.join(', ') || 'none'
+        }, missing coupons: ${diagnostics.missing_coupons.join(', ') || 'none'}`
     );
   }
 };
 
-const waitForClock = async (clockId, targetTime, maxWaitMs = 30000) => {
+const waitForClock = async (stripe, clockId, targetTime, maxWaitMs = 30000) => {
   const start = Date.now();
 
   while (Date.now() - start < maxWaitMs) {
@@ -1141,7 +948,7 @@ const waitForClock = async (clockId, targetTime, maxWaitMs = 30000) => {
   throw new Error('Test clock advance timed out');
 };
 
-const waitForInvoiceSettlement = async (invoiceId, maxWaitMs = 15000) => {
+const waitForInvoiceSettlement = async (stripe, invoiceId, maxWaitMs = 15000) => {
   const start = Date.now();
 
   while (Date.now() - start < maxWaitMs) {
@@ -1157,7 +964,7 @@ const waitForInvoiceSettlement = async (invoiceId, maxWaitMs = 15000) => {
   return stripe.invoices.retrieve(invoiceId);
 };
 
-const listCustomerInvoices = async (customerId) => {
+const listCustomerInvoices = async (stripe, customerId) => {
   const invoiceList = await stripe.invoices.list({
     customer: customerId,
     limit: 25,
@@ -1166,17 +973,17 @@ const listCustomerInvoices = async (customerId) => {
   return invoiceList.data;
 };
 
-const extractLatestInvoice = async (subscription) => {
+const extractLatestInvoice = async (stripe, subscription) => {
   const latestInvoice = subscription?.latest_invoice;
 
   if (!latestInvoice) return null;
 
   if (typeof latestInvoice === 'string') {
-    return waitForInvoiceSettlement(latestInvoice);
+    return waitForInvoiceSettlement(stripe, latestInvoice);
   }
 
   if (latestInvoice.id) {
-    return waitForInvoiceSettlement(latestInvoice.id);
+    return waitForInvoiceSettlement(stripe, latestInvoice.id);
   }
 
   return latestInvoice;
@@ -1211,7 +1018,9 @@ const buildUpgradeParams = ({ subscription, config, catalog }) => {
       {
         id: currentItem.id,
         price: upgradedPriceId,
-        ...(typeof currentItem.quantity === 'number' ? { quantity: currentItem.quantity } : {}),
+        ...(typeof currentItem.quantity === 'number'
+          ? { quantity: currentItem.quantity }
+          : {}),
       },
     ],
     payment_behavior: 'error_if_incomplete',
@@ -1266,7 +1075,7 @@ const getCanonicalClockStart = () => {
   throw new Error('Could not determine a canonical 30-day month start');
 };
 
-const cleanupScenario = async (record, reason = 'manual cleanup') => {
+const cleanupScenario = async ({ record, stripe, reason = 'manual cleanup' }) => {
   if (!record) {
     throw new Error('Scenario not found');
   }
@@ -1277,7 +1086,7 @@ const cleanupScenario = async (record, reason = 'manual cleanup') => {
       status: 'skipped',
       requested_at: new Date().toISOString(),
       completed_at: new Date().toISOString(),
-      errors: ['STRIPE_SECRET_KEY not configured'],
+      errors: ['Stripe runtime not configured for cleanup'],
     };
     touchScenarioRecord(record);
     return record.cleanup;
@@ -1337,9 +1146,15 @@ const cleanupScenario = async (record, reason = 'manual cleanup') => {
   return record.cleanup;
 };
 
-const runScenarioJob = async (record, config) => {
-  const catalog = await getCatalog();
-  ensureRuntimeReady(catalog);
+const runScenarioJob = async ({
+  record,
+  config,
+  stripe,
+  catalog,
+  runtime,
+  secretKey,
+}) => {
+  ensureRuntimeReady(catalog, runtime);
 
   const pathMeta = PATH_DEFS[config.upgrade_path];
   const initialCouponCode =
@@ -1420,7 +1235,7 @@ const runScenarioJob = async (record, config) => {
     touchScenarioRecord(record);
     console.log('✅ Subscription created:', subscription.id);
 
-    const initialInvoiceRaw = await extractLatestInvoice(subscription);
+    const initialInvoiceRaw = await extractLatestInvoice(stripe, subscription);
     const initialInvoice = buildInvoiceSummary(initialInvoiceRaw);
     const beforeDiscount = getPrimaryDiscount(subscription);
     const beforeDiscountState = buildDiscountState({
@@ -1449,10 +1264,10 @@ const runScenarioJob = async (record, config) => {
     const upgradeTime = clock.frozen_time + PRORATION_ADVANCE_DAYS * DAY_IN_SECONDS;
     console.log(`⏰ Advancing clock to Day ${PRORATION_ADVANCE_DAYS}...`);
     await stripe.testHelpers.testClocks.advance(clock.id, { frozen_time: upgradeTime });
-    const settledClock = await waitForClock(clock.id, upgradeTime);
+    const settledClock = await waitForClock(stripe, clock.id, upgradeTime);
     console.log(`✅ Clock at Day ${PRORATION_ADVANCE_DAYS}:`, settledClock.frozen_time);
 
-    const invoicesAtUpgradePoint = await listCustomerInvoices(customer.id);
+    const invoicesAtUpgradePoint = await listCustomerInvoices(stripe, customer.id);
     const day0InvoiceRaw =
       invoicesAtUpgradePoint.find((invoice) => invoice.id === initialInvoiceRaw?.id) ||
       initialInvoiceRaw;
@@ -1487,7 +1302,7 @@ const runScenarioJob = async (record, config) => {
     });
 
     const upgraded = await stripe.subscriptions.update(subscription.id, upgradeParams);
-    const upgradeInvoiceRaw = await extractLatestInvoice(upgraded);
+    const upgradeInvoiceRaw = await extractLatestInvoice(stripe, upgraded);
     const upgradeInvoice = buildInvoiceSummary(upgradeInvoiceRaw);
     if (upgradeInvoice) {
       upgradeInvoice.math = buildUpgradeInvoiceMath({
@@ -1499,7 +1314,7 @@ const runScenarioJob = async (record, config) => {
         afterCouponCode: getDiscountCode(getPrimaryDiscount(upgraded), catalog),
       });
     }
-    const invoicesAfterUpgrade = await listCustomerInvoices(customer.id);
+    const invoicesAfterUpgrade = await listCustomerInvoices(stripe, customer.id);
     const afterDiscount = getPrimaryDiscount(upgraded);
     const afterDiscountCode = getDiscountCode(afterDiscount, catalog);
     const afterDiscountState = buildDiscountState({
@@ -1539,7 +1354,7 @@ const runScenarioJob = async (record, config) => {
       customer: customer.id,
       subscription: subscription.id,
     };
-    const upcomingRaw = await createInvoicePreview(upcomingPreviewParams);
+    const upcomingRaw = await createInvoicePreview(secretKey, upcomingPreviewParams);
     const upcomingInvoice = buildInvoiceSummary(upcomingRaw);
 
     addScenarioStep(record, {
@@ -1597,46 +1412,56 @@ const runScenarioJob = async (record, config) => {
     };
     touchScenarioRecord(record);
 
-    await cleanupScenario(record, 'automatic cleanup after failure');
+    await cleanupScenario({
+      record,
+      stripe,
+      reason: 'automatic cleanup after failure',
+    });
     throw error;
   }
 };
 
-const respondWithScenario = (res, record) => {
-  const payload = cloneJson(record);
-
-  if (record.status === 'failed') {
-    return res.status(500).json(payload);
-  }
-
-  if (record.status === 'running' || record.status === 'queued') {
-    return res.status(202).json(payload);
-  }
-
-  return res.json(payload);
-};
+const resolveSecretKeyForRuntime = (runtimeAuth) =>
+  runtimeAuth?.mode === 'custom' ? runtimeAuth.secret_key : STRIPE_SECRET_KEY;
 
 router.get('/config', async (req, res) => {
   try {
-    const catalog = await getCatalog();
-    res.json(buildUiConfig(catalog));
+    const runtimeContext = await resolveRuntimeContext();
+    res.json(
+      buildUiConfig({
+        catalog: runtimeContext.catalog,
+        runtime: runtimeContext.runtime,
+        can_run: runtimeContext.can_run,
+        bundledScenarioBundle: runtimeContext.bundledScenarioBundle,
+      })
+    );
   } catch (error) {
-    res.json(buildUiConfig(null, error.message));
+    res.status(500).json({ error: error.message });
   }
 });
 
-router.get('/scenarios/:id', (req, res) => {
-  const record = getScenarioRecord(req.params.id);
+router.post('/config', async (req, res) => {
+  try {
+    const runtimeContext = await resolveRuntimeContext(req.body?.runtime_auth || {}, {
+      setupCatalog: Boolean(req.body?.setup_catalog),
+    });
 
-  if (!record) {
-    return res.status(404).json({ error: 'Scenario not found' });
+    res.json(
+      buildUiConfig({
+        catalog: runtimeContext.catalog,
+        runtime: runtimeContext.runtime,
+        can_run: runtimeContext.can_run,
+        bundledScenarioBundle: runtimeContext.bundledScenarioBundle,
+      })
+    );
+  } catch (error) {
+    res.status(400).json({ error: error.message });
   }
-
-  return respondWithScenario(res, record);
 });
 
 router.post('/scenarios/run', async (req, res) => {
   let config;
+  let record = null;
 
   try {
     config = normalizeScenarioInput(req.body || {});
@@ -1644,97 +1469,65 @@ router.post('/scenarios/run', async (req, res) => {
     return res.status(400).json({ error: error.message });
   }
 
-  const asyncMode = Boolean(req.body?.async);
-  const record = createScenarioRecord(config);
-
-  if (asyncMode) {
-    runScenarioJob(record, config).catch(() => {});
-    return res.status(202).json(cloneJson(record));
-  }
-
   try {
-    await runScenarioJob(record, config);
+    const runtimeContext = await resolveRuntimeContext(req.body?.runtime_auth || {});
+
+    if (runtimeContext.runtime.mode === 'sample') {
+      return res.status(400).json({
+        error: 'Sample mode cannot run live scenarios. Switch to the default demo account or provide your own Stripe key.',
+      });
+    }
+
+    ensureRuntimeReady(runtimeContext.catalog, runtimeContext.runtime);
+
+    record = createScenarioRecord(config, runtimeContext.runtime);
+
+    await runScenarioJob({
+      record,
+      config,
+      stripe: runtimeContext.stripe,
+      catalog: runtimeContext.catalog,
+      runtime: runtimeContext.runtime,
+      secretKey: resolveSecretKeyForRuntime(runtimeContext.runtimeAuth),
+    });
+
     return res.json(cloneJson(record));
   } catch (error) {
-    return res.status(500).json(cloneJson(record));
-  }
-});
-
-router.get('/scenarios/:id/invoices', async (req, res) => {
-  const record = getScenarioRecord(req.params.id);
-
-  if (!record) {
-    return res.status(404).json({ error: 'Scenario not found' });
-  }
-
-  try {
-    if (stripe && record.customer_id && !record.cleanup.deleted_resources.includes(`customer:${record.customer_id}`)) {
-      const invoices = await listCustomerInvoices(record.customer_id);
-      return res.json({
-        scenario_id: record.scenario_id,
-        invoices: invoices.map((invoice) => buildInvoiceSummary(invoice)),
-      });
+    if (record) {
+      return res.status(500).json(cloneJson(record));
     }
 
-    return res.json({
-      scenario_id: record.scenario_id,
-      invoices: record.artifacts.invoices || [],
-    });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(400).json({ error: error.message });
   }
 });
 
-router.get('/scenarios/:id/upcoming-invoice', async (req, res) => {
-  const record = getScenarioRecord(req.params.id);
+router.post('/scenarios/cleanup', async (req, res) => {
+  const record = req.body?.record;
 
-  if (!record) {
-    return res.status(404).json({ error: 'Scenario not found' });
+  if (!record || typeof record !== 'object') {
+    return res.status(400).json({ error: 'A scenario record payload is required for cleanup.' });
   }
 
   try {
-    if (
-      stripe &&
-      record.customer_id &&
-      record.subscription_id &&
-      !record.cleanup.deleted_resources.includes(`customer:${record.customer_id}`)
-    ) {
-      const previewParams = {
-        customer: record.customer_id,
-        subscription: record.subscription_id,
-      };
-      const upcoming = await createInvoicePreview(previewParams);
+    const runtimeContext = await resolveRuntimeContext(req.body?.runtime_auth || {});
 
-      return res.json({
-        scenario_id: record.scenario_id,
-        upcoming_invoice: buildInvoiceSummary(upcoming),
-      });
+    if (!runtimeContext.stripe) {
+      throw new Error('Cleanup requires a live Stripe runtime.');
     }
 
-    return res.json({
-      scenario_id: record.scenario_id,
-      upcoming_invoice: record.artifacts.upcoming_invoice,
+    const cleanup = await cleanupScenario({
+      record,
+      stripe: runtimeContext.stripe,
+      reason: 'manual cleanup',
     });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
 
-router.delete('/scenarios/:id', async (req, res) => {
-  const record = getScenarioRecord(req.params.id);
-
-  if (!record) {
-    return res.status(404).json({ error: 'Scenario not found' });
-  }
-
-  try {
-    const cleanup = await cleanupScenario(record, 'manual cleanup');
     return res.json({
       scenario_id: record.scenario_id,
       cleanup,
+      record: cloneJson(record),
     });
   } catch (error) {
-    return res.status(500).json({ error: error.message });
+    return res.status(400).json({ error: error.message });
   }
 });
 
