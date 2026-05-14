@@ -27,8 +27,9 @@ Open `http://127.0.0.1:3000`.
 
 ## Notes
 
-- `setup.js` is idempotent and writes `catalog.json`
+- `setup.js` is idempotent and writes a versioned `catalog.json`
 - The app loads catalog IDs from `catalog.json` first, then falls back to a live Stripe fetch
 - Scenario records are persisted to `scenario-store.json`, so cleanup and history endpoints still work after a server restart
 - Scenario definitions live in `scenarios/`; add Bob-generated JSON scenarios under `scenarios/bob/`
-- Service-period coupons are demo-tagged via metadata and summarized from paid discounted billing invoices
+- Service-period coupons use the preview API shape and require Stripe API version `2026-03-25.preview`
+- After pulling a coupon-schema change, rerun `npm run setup` so the preview-versioned coupons are created and `catalog.json` is refreshed

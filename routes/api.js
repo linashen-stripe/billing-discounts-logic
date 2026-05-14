@@ -3,7 +3,12 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const util = require('util');
-const { stripe, getCatalog } = require('../config');
+const {
+  stripe,
+  getCatalog,
+  STRIPE_API_VERSION,
+  STRIPE_SECRET_KEY,
+} = require('../config');
 const {
   ACTION_DEFS,
   COUPON_DEFS,
@@ -23,6 +28,7 @@ const DEMO_TAG = 'billing-discounts';
 const DEFAULT_TEST_PAYMENT_METHOD = 'pm_card_us';
 const DEFAULT_CUSTOMER_COUNTRY = 'SG';
 const THIRTY_DAY_MONTHS_UTC = new Set([3, 5, 8, 10]);
+const SCENARIO_SCHEMA_VERSION = '2026-03-25.preview.v2.item-replace';
 const SCENARIO_STORE_PATH = path.join(__dirname, '..', 'scenario-store.json');
 const SCENARIO_STORE_TMP_PATH = `${SCENARIO_STORE_PATH}.tmp`;
 
@@ -50,6 +56,7 @@ const normalizeScenarioRecord = (record) => {
 
   return {
     ...record,
+    schema_version: record.schema_version || null,
     scenario_code: record.scenario_code || record.scenario_id,
     status: record.status || 'queued',
     created_at: record.created_at || new Date().toISOString(),
@@ -162,6 +169,65 @@ const reverseLookup = (entries, id) =>
 const toIso = (seconds) =>
   typeof seconds === 'number' ? new Date(seconds * 1000).toISOString() : null;
 
+const appendStripeFormValue = (form, key, value) => {
+  if (value == null) return;
+
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) =>
+      appendStripeFormValue(form, `${key}[${index}]`, entry)
+    );
+    return;
+  }
+
+  if (typeof value === 'object') {
+    Object.entries(value).forEach(([childKey, childValue]) =>
+      appendStripeFormValue(form, `${key}[${childKey}]`, childValue)
+    );
+    return;
+  }
+
+  form.append(key, String(value));
+};
+
+const encodeStripeForm = (params) => {
+  const form = new URLSearchParams();
+  Object.entries(params || {}).forEach(([key, value]) =>
+    appendStripeFormValue(form, key, value)
+  );
+  return form;
+};
+
+const createInvoicePreview = async (params) => {
+  if (!STRIPE_SECRET_KEY) {
+    throw new Error('STRIPE_SECRET_KEY not configured');
+  }
+
+  const response = await fetch('https://api.stripe.com/v1/invoices/create_preview', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
+      'Stripe-Version': STRIPE_API_VERSION,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: encodeStripeForm(params),
+  });
+
+  const payload = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    const error = new Error(
+      payload?.error?.message || `Invoice preview failed (${response.status})`
+    );
+    error.type = payload?.error?.type || null;
+    error.code = payload?.error?.code || null;
+    error.statusCode = response.status;
+    error.raw = payload;
+    throw error;
+  }
+
+  return payload;
+};
+
 const formatClockLabel = (seconds) =>
   typeof seconds === 'number'
     ? new Date(seconds * 1000).toLocaleString('en-US', {
@@ -187,6 +253,8 @@ const getCatalogDiagnostics = (catalog) => {
 
 const buildUiConfig = (catalog, catalogError = null) => {
   const diagnostics = getCatalogDiagnostics(catalog);
+  const cachedScenarios = getCachedScenarioDigests();
+  const cacheDiagnostics = getScenarioCacheDiagnostics();
 
   return {
     can_run: Boolean(stripe) && diagnostics.ready,
@@ -208,6 +276,14 @@ const buildUiConfig = (catalog, catalogError = null) => {
     upgrade_paths: Object.values(PATH_DEFS),
     discount_actions: Object.values(ACTION_DEFS),
     all_scenarios: listAllScenarioDefinitions(),
+    cached_scenarios: cachedScenarios,
+    cached_scenario_count: cachedScenarios.length,
+    cache: cacheDiagnostics,
+    cached_scenarios_updated_at:
+      cachedScenarios.reduce((latest, scenario) => {
+        if (!scenario.updated_at) return latest;
+        return !latest || scenario.updated_at > latest ? scenario.updated_at : latest;
+      }, null),
   };
 };
 
@@ -239,6 +315,7 @@ const createScenarioRecord = (config) => {
   const now = new Date().toISOString();
 
   const record = {
+    schema_version: SCENARIO_SCHEMA_VERSION,
     scenario_id,
     scenario_code: config.scenario_code,
     status: 'queued',
@@ -278,10 +355,39 @@ const addScenarioStep = (record, step) => {
   touchScenarioRecord(record);
 };
 
-const getDiscountCode = (discount, catalog) => {
-  if (!discount || !discount.coupon) return null;
+const getPrimaryDiscount = (resource) => {
+  if (!resource || typeof resource !== 'object') return null;
 
-  const coupon = discount.coupon;
+  if (resource.discount && typeof resource.discount === 'object') {
+    return resource.discount;
+  }
+
+  if (Array.isArray(resource.discounts)) {
+    return resource.discounts.find(
+      (discount) => discount && typeof discount === 'object'
+    ) || null;
+  }
+
+  return null;
+};
+
+const getDiscountCouponRef = (discount) => {
+  if (!discount || typeof discount !== 'object') return null;
+
+  if (discount.coupon) {
+    return discount.coupon;
+  }
+
+  if (discount.source?.coupon) {
+    return discount.source.coupon;
+  }
+
+  return null;
+};
+
+const getDiscountCode = (discount, catalog) => {
+  const coupon = getDiscountCouponRef(discount);
+  if (!coupon) return null;
 
   if (typeof coupon === 'object' && coupon.metadata?.coupon) {
     return coupon.metadata.coupon;
@@ -301,21 +407,34 @@ const getDiscountCode = (discount, catalog) => {
 const totalDiscountAmount = (invoice) =>
   sumBy(invoice?.total_discount_amounts || [], (discountAmount) => discountAmount.amount);
 
+const totalLineDiscountAmount = (line) =>
+  sumBy(line?.discount_amounts || [], (discountAmount) => discountAmount.amount);
+
+const isProrationLine = (line) =>
+  Boolean(line?.proration || line?.parent?.subscription_item_details?.proration);
+
 const summarizeLineItem = (line) => ({
   id: line.id,
   amount: line.amount,
   currency: line.currency,
   description: line.description,
-  proration: Boolean(line.proration),
+  proration: isProrationLine(line),
   type: line.type,
+  discount_amount: totalLineDiscountAmount(line),
   period: {
     start: line.period?.start || null,
     end: line.period?.end || null,
   },
 });
 
+const isSubscriptionChargeLine = (line) =>
+  line.amount > 0 &&
+  (isProrationLine(line) ||
+    line.type === 'subscription' ||
+    line.parent?.type === 'subscription_item_details');
+
 const isBillingCycleLine = (line) =>
-  line.amount > 0 && !line.proration && line.type === 'subscription';
+  line.amount > 0 && !isProrationLine(line) && line.type === 'subscription';
 
 const isBillingCycleInvoice = (invoice) => {
   const lines = invoice?.lines?.data || [];
@@ -343,20 +462,104 @@ const buildInvoiceSummary = (invoice) => {
     amount_due: invoice.amount_due ?? null,
     discount_applied: totalDiscountAmount(invoice),
     proration_credit: sumBy(
-      lines.filter((line) => line.proration && line.amount < 0),
+      lines.filter((line) => isProrationLine(line) && line.amount < 0),
       (line) => line.amount
     ),
     new_plan_charge: sumBy(
-      lines.filter((line) => line.amount > 0 && (line.proration || line.type === 'subscription')),
+      lines.filter((line) => isSubscriptionChargeLine(line)),
       (line) => line.amount
     ),
     line_items: lines.map(summarizeLineItem),
   };
 };
 
+const getCachedScenarioDigests = () => {
+  const latestCompletedByCode = new Map();
+  const latestFailedByCode = new Map();
+
+  Array.from(scenarioStore.values())
+    .filter(
+      (record) =>
+        record?.scenario_code && record.schema_version === SCENARIO_SCHEMA_VERSION
+    )
+    .sort((left, right) =>
+      String(right.updated_at || '').localeCompare(String(left.updated_at || ''))
+    )
+    .forEach((record) => {
+      if (record.status === 'completed' && !latestCompletedByCode.has(record.scenario_code)) {
+        latestCompletedByCode.set(record.scenario_code, record);
+        return;
+      }
+
+      if (record.status === 'failed' && !latestFailedByCode.has(record.scenario_code)) {
+        latestFailedByCode.set(record.scenario_code, record);
+      }
+    });
+
+  return listAllScenarioDefinitions()
+    .map((scenario) => {
+      const record =
+        latestCompletedByCode.get(scenario.scenario_code) ||
+        latestFailedByCode.get(scenario.scenario_code);
+
+      if (!record) return null;
+
+      return {
+        scenario_id: record.scenario_id,
+        scenario_code: record.scenario_code,
+        status: record.status,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        config: cloneJson(record.config),
+        summary: cloneJson(record.summary),
+        matrix_row: cloneJson(record.matrix_row),
+        cleanup: cloneJson(record.cleanup),
+        error: cloneJson(record.error),
+      };
+    })
+    .filter(Boolean);
+};
+
+const getScenarioCacheDiagnostics = () => {
+  const compatibleScenarioCodes = new Set();
+  const incompatibleScenarioCodes = new Set();
+
+  Array.from(scenarioStore.values()).forEach((record) => {
+    if (
+      !record?.scenario_code ||
+      !['completed', 'failed'].includes(record.status)
+    ) {
+      return;
+    }
+
+    if (record.schema_version === SCENARIO_SCHEMA_VERSION) {
+      compatibleScenarioCodes.add(record.scenario_code);
+      return;
+    }
+
+    incompatibleScenarioCodes.add(record.scenario_code);
+  });
+
+  const ignoredScenarioCodes = Array.from(incompatibleScenarioCodes).filter(
+    (scenarioCode) => !compatibleScenarioCodes.has(scenarioCode)
+  );
+
+  return {
+    schema_version: SCENARIO_SCHEMA_VERSION,
+    compatible_scenario_count: compatibleScenarioCodes.size,
+    ignored_scenario_count: ignoredScenarioCodes.length,
+  };
+};
+
 const getSubscriptionPeriodSeconds = (subscription) => {
-  const start = subscription?.current_period_start;
-  const end = subscription?.current_period_end;
+  const start =
+    subscription?.current_period_start ??
+    subscription?.items?.data?.[0]?.current_period_start ??
+    null;
+  const end =
+    subscription?.current_period_end ??
+    subscription?.items?.data?.[0]?.current_period_end ??
+    null;
 
   if (typeof start !== 'number' || typeof end !== 'number' || end <= start) {
     return null;
@@ -432,12 +635,21 @@ const buildUpgradeMathTerm = ({
       : null;
 
   const isCredit = line.amount < 0;
+  const isProration = isProrationLine(line);
+  const lineDiscountAmount = totalLineDiscountAmount(line);
   const pricing = getDiscountPricingDetails(plan.amount, couponCode);
+  const baseAmount =
+    isProration &&
+    typeof linePeriodSeconds === 'number' &&
+    typeof fullPeriodSeconds === 'number' &&
+    fullPeriodSeconds > 0
+      ? Math.round((plan.amount * linePeriodSeconds) / fullPeriodSeconds)
+      : Math.abs(line.subtotal ?? line.amount ?? 0);
 
   return {
     label: isCredit
       ? `Unused ${plan.name} credit`
-      : line.proration
+      : isProration
         ? `Remaining ${plan.name} time`
         : `${plan.name} charge`,
     amount: line.amount,
@@ -445,12 +657,125 @@ const buildUpgradeMathTerm = ({
     kind: isCredit ? 'credit' : 'charge',
     plan_label: plan.label,
     full_amount: plan.amount,
+    base_amount: baseAmount,
     line_description: line.description,
-    is_proration: Boolean(line.proration),
-    fraction_numerator_days: line.proration ? toDayCount(linePeriodSeconds) : null,
-    fraction_denominator_days: line.proration ? toDayCount(fullPeriodSeconds) : null,
+    period_start: line.period?.start || null,
+    period_end: line.period?.end || null,
+    period_start_at: toIso(line.period?.start),
+    period_end_at: toIso(line.period?.end),
+    period_days: toDayCount(linePeriodSeconds),
+    is_proration: isProration,
+    line_discount_amount: lineDiscountAmount,
+    fraction_numerator_days: isProration ? toDayCount(linePeriodSeconds) : null,
+    fraction_denominator_days: isProration ? toDayCount(fullPeriodSeconds) : null,
     ...pricing,
   };
+};
+
+const getTermUndiscountedAbsoluteAmount = (term) => {
+  if (typeof term?.base_amount === 'number') {
+    return term.base_amount;
+  }
+
+  if (!term || typeof term.full_amount !== 'number') {
+    return Math.abs(term?.amount || 0);
+  }
+
+  if (
+    term.is_proration &&
+    typeof term.fraction_numerator_days === 'number' &&
+    typeof term.fraction_denominator_days === 'number' &&
+    term.fraction_denominator_days > 0
+  ) {
+    return Math.round(
+      (term.full_amount * term.fraction_numerator_days) / term.fraction_denominator_days
+    );
+  }
+
+  return term.full_amount;
+};
+
+const buildUpgradeMathMetrics = (terms, invoiceLevelDiscountAmount = 0) => {
+  const metrics = {
+    invoice_level_discount_amount: invoiceLevelDiscountAmount,
+    embedded_charge_discount_amount: 0,
+    embedded_credit_discount_amount: 0,
+    embedded_discount_amount: 0,
+    gross_discount_amount: invoiceLevelDiscountAmount,
+    net_discount_effect: 0,
+  };
+
+  const enrichedTerms = terms.map((term) => {
+    const undiscountedAbsoluteAmount = getTermUndiscountedAbsoluteAmount(term);
+    const actualAbsoluteAmount = Math.abs(term.amount || 0);
+    const lineDiscountAmount = term.line_discount_amount || 0;
+    const embeddedDiscountAmount = Math.max(
+      undiscountedAbsoluteAmount - actualAbsoluteAmount - lineDiscountAmount,
+      0
+    );
+    const invoiceLevelDiscountEffect =
+      term.kind === 'credit' ? -lineDiscountAmount : lineDiscountAmount;
+    const invoiceTotalDiscountEffect =
+      invoiceLevelDiscountEffect +
+      (term.kind === 'credit' ? -embeddedDiscountAmount : embeddedDiscountAmount);
+
+    metrics.embedded_discount_amount += embeddedDiscountAmount;
+    metrics.gross_discount_amount += embeddedDiscountAmount;
+    metrics.net_discount_effect += invoiceTotalDiscountEffect;
+
+    if (term.kind === 'credit') {
+      metrics.embedded_credit_discount_amount += embeddedDiscountAmount;
+    } else {
+      metrics.embedded_charge_discount_amount += embeddedDiscountAmount;
+    }
+
+    return {
+      ...term,
+      undiscounted_amount: undiscountedAbsoluteAmount,
+      embedded_discount_amount: embeddedDiscountAmount,
+      invoice_level_discount_effect: invoiceLevelDiscountEffect,
+      invoice_total_discount_effect: invoiceTotalDiscountEffect,
+    };
+  });
+
+  return {
+    terms: enrichedTerms,
+    metrics,
+  };
+};
+
+const buildUpgradeMathNote = (metrics) => {
+  if (!metrics) {
+    return 'The upgrade invoice is the sum of the charge and credit terms below.';
+  }
+
+  if (
+    metrics.gross_discount_amount > 0 &&
+    metrics.net_discount_effect === 0 &&
+    metrics.embedded_credit_discount_amount > 0
+  ) {
+    return 'Discounted amounts exist on both the new-plan charge and the unused-plan credit, but they cancel in the final invoice total, so the net discount effect is $0.00.';
+  }
+
+  if (
+    metrics.gross_discount_amount > metrics.net_discount_effect &&
+    metrics.embedded_credit_discount_amount > 0
+  ) {
+    return 'Part of the discount reduced the unused-plan credit, so the net invoice benefit is smaller than the gross discounted amounts shown across the lines.';
+  }
+
+  if (
+    metrics.invoice_level_discount_amount === 0 &&
+    metrics.embedded_discount_amount > 0
+  ) {
+    return 'Stripe baked the discount into the proration line amounts instead of populating the invoice-level discount total.';
+  }
+
+  if (metrics.invoice_level_discount_amount > 0) {
+    return 'Stripe reported part of the upgrade discount at the invoice level. Any remaining savings below were baked into individual line amounts.';
+  }
+
+  return 'The upgrade invoice is the sum of the charge and credit terms below.';
 };
 
 const buildUpgradeInvoiceMath = ({
@@ -503,17 +828,22 @@ const buildUpgradeInvoiceMath = ({
     return null;
   }
 
+  const invoiceLevelDiscountAmount = totalDiscountAmount(upgradeInvoiceRaw);
+  const { terms: enrichedTerms, metrics } = buildUpgradeMathMetrics(
+    terms,
+    invoiceLevelDiscountAmount
+  );
+
   return {
     total: upgradeInvoiceRaw.total ?? upgradeInvoiceRaw.amount_due ?? null,
     currency: upgradeInvoiceRaw.currency,
-    note: terms.some((term) => term.discount_type !== 'none')
-      ? 'Stripe has already baked the discount into these upgrade line amounts, so the invoice-level discount total can still be zero.'
-      : 'The upgrade invoice is the sum of the charge and credit terms below.',
-    terms,
+    note: buildUpgradeMathNote(metrics),
+    ...metrics,
+    terms: enrichedTerms,
   };
 };
 
-const countConsumedServicePeriods = (invoices, discountStart) =>
+const countObservedDiscountedBillingInvoices = (invoices, discountStart) =>
   invoices.filter((invoice) => {
     if (invoice.status !== 'paid') return false;
     if (typeof invoice.created !== 'number' || invoice.created < discountStart) return false;
@@ -549,11 +879,14 @@ const buildDiscountState = ({ discount, couponCode, currentTime, invoices = [] }
   const baseState = {
     active: true,
     coupon: couponCode,
-    coupon_id: typeof discount.coupon === 'object' ? discount.coupon.id : discount.coupon,
+    coupon_id:
+      typeof getDiscountCouponRef(discount) === 'object'
+        ? getDiscountCouponRef(discount).id
+        : getDiscountCouponRef(discount),
     label: couponMeta.label,
     short_label: couponMeta.short_label,
     tracking_type: couponMeta.tracking_type,
-    duration_in_months: couponMeta.duration_in_months,
+    duration_in_months: couponMeta.duration_in_months || null,
     start: discount.start || null,
     start_at: toIso(discount.start),
     end: discount.end || null,
@@ -561,18 +894,34 @@ const buildDiscountState = ({ discount, couponCode, currentTime, invoices = [] }
   };
 
   if (couponMeta.tracking_type === 'service_period') {
-    const consumed_cycles = countConsumedServicePeriods(invoices, discount.start);
+    const observedDiscountedBillingInvoices = countObservedDiscountedBillingInvoices(
+      invoices,
+      discount.start
+    );
 
     return {
       ...baseState,
-      consumed_cycles,
-      configured_cycles: couponMeta.duration_in_months,
-      approx_remaining_cycles: Math.max(
-        couponMeta.duration_in_months - consumed_cycles,
-        0
+      service_period: cloneJson(couponMeta.service_period || null),
+      service_period_interval: couponMeta.service_period?.interval || null,
+      service_period_interval_count:
+        couponMeta.service_period?.interval_count || null,
+      service_period_iterations_type:
+        couponMeta.service_period?.iterations?.type || null,
+      service_period_iterations_count:
+        couponMeta.service_period?.iterations?.count || null,
+      service_period_anchored_at:
+        discount.service_period_details?.service_period_anchored_at || null,
+      service_period_anchored_at_iso: toIso(
+        discount.service_period_details?.service_period_anchored_at
       ),
+      service_period_start_date:
+        discount.service_period_details?.start_date || null,
+      service_period_start_date_iso: toIso(
+        discount.service_period_details?.start_date
+      ),
+      observed_discounted_billing_invoices: observedDiscountedBillingInvoices,
       note:
-        'Service-period estimates are derived from paid discounted billing invoices since the current discount started.',
+        'Preview service-period coupons use the coupon-defined service_period cadence, not duration_in_months. The interval is defined on the coupon itself. Observed discounted billing invoices are shown only as an aid while you inspect how Stripe applied the SPC across renewal and upgrade invoices.',
     };
   }
 
@@ -686,7 +1035,7 @@ const buildMatrixOutcomeLabel = (outcome, discountStateAfter) => {
   switch (outcome.code) {
     case 'carried':
       if (discountStateAfter.tracking_type === 'service_period') {
-        return `Carried (${discountStateAfter.approx_remaining_cycles} cycles est.)`;
+        return 'Carried (SPC active)';
       }
       if (discountStateAfter.days_left != null) {
         return `Carried (${discountStateAfter.days_left}d left)`;
@@ -839,7 +1188,7 @@ const buildCreateSubscriptionParams = ({ customerId, config, catalog }) => {
     items: [{ price: getPriceId(catalog, 'basic-monthly') }],
     collection_method: 'charge_automatically',
     payment_behavior: 'error_if_incomplete',
-    expand: ['latest_invoice'],
+    expand: ['latest_invoice', 'discounts'],
     metadata: {
       demo: DEMO_TAG,
       scenario_code: config.scenario_code,
@@ -856,14 +1205,18 @@ const buildCreateSubscriptionParams = ({ customerId, config, catalog }) => {
 const buildUpgradeParams = ({ subscription, config, catalog }) => {
   const pathMeta = PATH_DEFS[config.upgrade_path];
   const upgradedPriceId = getPriceId(catalog, pathMeta.upgraded_plan_key);
+  const currentItem = subscription.items.data[0];
   const params = {
     items: [
-      { id: subscription.items.data[0].id, deleted: true },
-      { price: upgradedPriceId },
+      {
+        id: currentItem.id,
+        price: upgradedPriceId,
+        ...(typeof currentItem.quantity === 'number' ? { quantity: currentItem.quantity } : {}),
+      },
     ],
     payment_behavior: 'error_if_incomplete',
     proration_behavior: 'always_invoice',
-    expand: ['latest_invoice'],
+    expand: ['latest_invoice', 'discounts'],
   };
 
   if (config.upgrade_path === 'B') {
@@ -1069,8 +1422,9 @@ const runScenarioJob = async (record, config) => {
 
     const initialInvoiceRaw = await extractLatestInvoice(subscription);
     const initialInvoice = buildInvoiceSummary(initialInvoiceRaw);
+    const beforeDiscount = getPrimaryDiscount(subscription);
     const beforeDiscountState = buildDiscountState({
-      discount: subscription.discount,
+      discount: beforeDiscount,
       couponCode: initialCouponCode,
       currentTime: clock.frozen_time,
       invoices: initialInvoiceRaw ? [initialInvoiceRaw] : [],
@@ -1114,7 +1468,7 @@ const runScenarioJob = async (record, config) => {
         frozen_time_label: formatClockLabel(settledClock.frozen_time),
         initial_invoice: buildInvoiceSummary(day0InvoiceRaw),
         discount_state: buildDiscountState({
-          discount: subscription.discount,
+          discount: beforeDiscount,
           couponCode: initialCouponCode,
           currentTime: settledClock.frozen_time,
           invoices: invoicesAtUpgradePoint,
@@ -1142,20 +1496,21 @@ const runScenarioJob = async (record, config) => {
         subscriptionAfter: upgraded,
         upgradeInvoiceRaw,
         beforeCouponCode: initialCouponCode,
-        afterCouponCode: getDiscountCode(upgraded.discount, catalog),
+        afterCouponCode: getDiscountCode(getPrimaryDiscount(upgraded), catalog),
       });
     }
     const invoicesAfterUpgrade = await listCustomerInvoices(customer.id);
-    const afterDiscountCode = getDiscountCode(upgraded.discount, catalog);
+    const afterDiscount = getPrimaryDiscount(upgraded);
+    const afterDiscountCode = getDiscountCode(afterDiscount, catalog);
     const afterDiscountState = buildDiscountState({
-      discount: upgraded.discount,
+      discount: afterDiscount,
       couponCode: afterDiscountCode,
       currentTime: settledClock.frozen_time,
       invoices: invoicesAfterUpgrade,
     });
     const outcome = buildDiscountOutcome({
-      beforeDiscount: subscription.discount,
-      afterDiscount: upgraded.discount,
+      beforeDiscount,
+      afterDiscount,
       beforeCode: initialCouponCode,
       afterCode: afterDiscountCode,
       replaceWith: config.replace_with,
@@ -1180,19 +1535,17 @@ const runScenarioJob = async (record, config) => {
       },
     });
 
-    const upcomingRaw = await stripe.invoices.retrieveUpcoming({
+    const upcomingPreviewParams = {
       customer: customer.id,
       subscription: subscription.id,
-    });
+    };
+    const upcomingRaw = await createInvoicePreview(upcomingPreviewParams);
     const upcomingInvoice = buildInvoiceSummary(upcomingRaw);
 
     addScenarioStep(record, {
       step: 6,
       label: 'Upcoming invoice (next billing cycle)',
-      api_call: formatApiCall('invoices.retrieveUpcoming', {
-        customer: customer.id,
-        subscription: subscription.id,
-      }),
+      api_call: formatApiCall('invoices.createPreview', upcomingPreviewParams),
       result: {
         invoice: upcomingInvoice,
         discount_state: afterDiscountState,
@@ -1346,10 +1699,11 @@ router.get('/scenarios/:id/upcoming-invoice', async (req, res) => {
       record.subscription_id &&
       !record.cleanup.deleted_resources.includes(`customer:${record.customer_id}`)
     ) {
-      const upcoming = await stripe.invoices.retrieveUpcoming({
+      const previewParams = {
         customer: record.customer_id,
         subscription: record.subscription_id,
-      });
+      };
+      const upcoming = await createInvoicePreview(previewParams);
 
       return res.json({
         scenario_id: record.scenario_id,

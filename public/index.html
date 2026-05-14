@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Billing Discounts Logic</title>
-    <link rel="stylesheet" href="/css/styles.css" />
+    <link rel="stylesheet" href="/css/styles.css?v=20260514i" />
   </head>
   <body>
     <div class="app-shell">
@@ -53,8 +53,17 @@
           <section class="form-section">
             <div class="section-heading">
               <span class="step-index">03</span>
-              <div>
-                <h2>Discount Action On Upgrade</h2>
+              <div class="section-heading-copy">
+                <div class="section-heading-topline">
+                  <h2>Discount Action On Upgrade</h2>
+                  <button
+                    type="button"
+                    id="discount-action-info-button"
+                    class="ghost-button info-button"
+                  >
+                    Info
+                  </button>
+                </div>
                 <p>Control whether the existing discount is inherited, reset, replaced, or removed.</p>
               </div>
             </div>
@@ -74,7 +83,10 @@
             </button>
           </div>
 
-          <div class="button-row compact-row">
+          <div class="button-row button-row-3 compact-row">
+            <button type="button" id="load-last-run-button" class="ghost-button" disabled>
+              Load Last Run
+            </button>
             <button type="button" id="cleanup-button" class="ghost-button" disabled>
               Clean Up Selected
             </button>
@@ -98,8 +110,12 @@
               <h2>Catalog Notes</h2>
               <p>
                 D1 and D2 are treated as calendar-window discounts. D3 and D4
-                are tagged as service-period demos and summarized from paid
-                discounted billing invoices.
+                are tagged as preview service-period coupons. Their cadence is
+                defined on the coupon itself, for example 1-month periods with
+                3 counted iterations. The app shows that configured SPC cadence
+                alongside observed discounted billing invoices so you can verify
+                how Stripe applied the discount across renewal and upgrade
+                invoices.
               </p>
             </div>
           </div>
@@ -153,7 +169,9 @@
                 <p class="matrix-kicker">Run All Summary</p>
                 <h3>32-scenario matrix</h3>
                 <p id="matrix-status">
-                  Each row is filled as a scenario completes. Click a row to inspect its full timeline.
+                  Cached matrix results load automatically when available. Click an upgrade invoice amount
+                  to inspect the saved calculation, or click a scenario code to reopen that cached
+                  scenario in the detailed panel.
                 </p>
               </div>
               <div class="matrix-metrics">
@@ -181,7 +199,7 @@
                     <th>Initial Discount</th>
                     <th>Action</th>
                     <th>Upgrade Invoice</th>
-                    <th>Discount On Invoice</th>
+                    <th>Discount Effect</th>
                     <th>Next Invoice</th>
                     <th>Discount Carried?</th>
                   </tr>
@@ -198,6 +216,36 @@
       </main>
     </div>
 
-    <script src="/js/app.js"></script>
+    <div class="modal-backdrop is-hidden" id="action-info-modal">
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="action-info-title">
+        <div class="modal-header">
+          <div>
+            <p class="eyebrow">Discount Action Guide</p>
+            <h3 id="action-info-title">Subscription update examples</h3>
+          </div>
+          <button type="button" class="ghost-button modal-close" id="action-info-close">
+            Close
+          </button>
+        </div>
+        <div id="action-info-body"></div>
+      </section>
+    </div>
+
+    <div class="modal-backdrop is-hidden" id="invoice-calc-modal">
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="invoice-calc-title">
+        <div class="modal-header">
+          <div>
+            <p class="eyebrow">Upgrade Invoice Calculation</p>
+            <h3 id="invoice-calc-title">Upgrade invoice math</h3>
+          </div>
+          <button type="button" class="ghost-button modal-close" id="invoice-calc-close">
+            Close
+          </button>
+        </div>
+        <div id="invoice-calc-body"></div>
+      </section>
+    </div>
+
+    <script src="/js/app.js?v=20260514i"></script>
   </body>
 </html>

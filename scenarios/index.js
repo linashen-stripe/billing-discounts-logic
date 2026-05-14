@@ -72,22 +72,36 @@ const COUPON_DEFS = {
   D3: {
     code: 'D3',
     name: 'Service-period-flat',
-    label: 'D3 — $20 off for 3 service periods',
-    short_label: 'D3 $20 / 3 cycles',
+    label: 'D3 — $20 off for 3 monthly service periods',
+    short_label: 'D3 $20 / 3x1mo SPC',
     value_label: '$20 off',
     amount_off: 2000,
     tracking_type: 'service_period',
-    duration_in_months: 3,
+    service_period: {
+      interval: 'month',
+      interval_count: 1,
+      iterations: {
+        count: 3,
+        type: 'count',
+      },
+    },
   },
   D4: {
     code: 'D4',
     name: 'Service-period-pct',
-    label: 'D4 — 20% off for 3 service periods',
-    short_label: 'D4 20% / 3 cycles',
+    label: 'D4 — 20% off for 3 monthly service periods',
+    short_label: 'D4 20% / 3x1mo SPC',
     value_label: '20% off',
     percent_off: 20,
     tracking_type: 'service_period',
-    duration_in_months: 3,
+    service_period: {
+      interval: 'month',
+      interval_count: 1,
+      iterations: {
+        count: 3,
+        type: 'count',
+      },
+    },
   },
 };
 
@@ -113,22 +127,22 @@ const PATH_DEFS = {
 const ACTION_DEFS = {
   inherit: {
     key: 'inherit',
-    label: 'Inherit (omit discounts)',
+    label: 'Omit discounts on update. Stripe keeps the existing subscription discount attached.',
     short_label: 'Inherit',
   },
   same: {
     key: 'same',
-    label: 'Keep same discount',
+    label: 'Pass the same coupon again in discounts[]. Stripe treats it as an explicit re-apply.',
     short_label: 'Same',
   },
   replace: {
     key: 'replace',
-    label: 'Replace with another discount',
+    label: 'Pass a different coupon in discounts[]. The old discount is replaced with the new one.',
     short_label: 'Replace',
   },
   remove: {
     key: 'remove',
-    label: 'Remove discounts',
+    label: 'Send discounts: [] on update to clear the subscription discount.',
     short_label: 'Remove',
   },
 };

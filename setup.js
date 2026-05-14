@@ -8,6 +8,8 @@ const dryRun = process.argv.includes('--dry-run');
 const CATALOG_PATH = path.join(__dirname, 'catalog.json');
 const DEMO_TAG = 'billing-discounts';
 const PRODUCT_KEY = 'demo-subscription';
+const STRIPE_API_VERSION = '2026-03-25.preview';
+const CATALOG_SCHEMA_VERSION = '2026-03-25.preview.v1';
 
 const PRICE_DEFS = [
   {
@@ -52,7 +54,11 @@ const COUPON_DEFS = [
       currency: 'usd',
       duration: 'repeating',
       duration_in_months: 3,
-      metadata: { demo: DEMO_TAG, coupon: 'D1' },
+      metadata: {
+        demo: DEMO_TAG,
+        coupon: 'D1',
+        catalog_version: CATALOG_SCHEMA_VERSION,
+      },
     },
   },
   {
@@ -63,37 +69,57 @@ const COUPON_DEFS = [
       percent_off: 20,
       duration: 'repeating',
       duration_in_months: 3,
-      metadata: { demo: DEMO_TAG, coupon: 'D2' },
+      metadata: {
+        demo: DEMO_TAG,
+        coupon: 'D2',
+        catalog_version: CATALOG_SCHEMA_VERSION,
+      },
     },
   },
   {
     key: 'D3',
-    label: 'Coupon D3 (Service-period $20 off 3 cycles)',
+    label: 'Coupon D3 (Service-period $20 off 3 monthly periods)',
     params: {
       name: 'Service-period-flat',
       amount_off: 2000,
       currency: 'usd',
-      duration: 'repeating',
-      duration_in_months: 3,
+      duration: 'service_period',
+      service_period: {
+        interval: 'month',
+        interval_count: 1,
+        iterations: {
+          count: 3,
+          type: 'count',
+        },
+      },
       metadata: {
         demo: DEMO_TAG,
         coupon: 'D3',
-        duration_type: 'service_period',
+        catalog_version: CATALOG_SCHEMA_VERSION,
+        duration_type: 'service_period_preview',
       },
     },
   },
   {
     key: 'D4',
-    label: 'Coupon D4 (Service-period 20% off 3 cycles)',
+    label: 'Coupon D4 (Service-period 20% off 3 monthly periods)',
     params: {
       name: 'Service-period-pct',
       percent_off: 20,
-      duration: 'repeating',
-      duration_in_months: 3,
+      duration: 'service_period',
+      service_period: {
+        interval: 'month',
+        interval_count: 1,
+        iterations: {
+          count: 3,
+          type: 'count',
+        },
+      },
       metadata: {
         demo: DEMO_TAG,
         coupon: 'D4',
-        duration_type: 'service_period',
+        catalog_version: CATALOG_SCHEMA_VERSION,
+        duration_type: 'service_period_preview',
       },
     },
   },
@@ -106,6 +132,7 @@ const writeCatalog = (catalog) => {
 const run = async () => {
   if (dryRun) {
     console.log('Dry run: would upsert products, prices, and coupons for demo.');
+    console.log('Stripe API version:', STRIPE_API_VERSION);
     console.log('Expected product metadata: demo=billing-discounts, product=demo-subscription');
     console.log(
       'Expected prices:',
@@ -124,7 +151,7 @@ const run = async () => {
   }
 
   const Stripe = require('stripe');
-  const stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' });
+  const stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
 
   const products = await stripe.products.list({ active: true, limit: 100 });
   const existingProduct = products.data.find(
@@ -152,6 +179,8 @@ const run = async () => {
   const existingCoupons = await stripe.coupons.list({ limit: 100 });
 
   const catalog = {
+    version: CATALOG_SCHEMA_VERSION,
+    stripe_api_version: STRIPE_API_VERSION,
     prices: {},
     coupons: {},
   };
@@ -174,7 +203,9 @@ const run = async () => {
 
   for (const couponDef of COUPON_DEFS) {
     const found = existingCoupons.data.find(
-      (coupon) => coupon.metadata?.coupon === couponDef.key
+      (coupon) =>
+        coupon.metadata?.coupon === couponDef.key &&
+        coupon.metadata?.catalog_version === CATALOG_SCHEMA_VERSION
     );
 
     const coupon = found || (await stripe.coupons.create(couponDef.params));

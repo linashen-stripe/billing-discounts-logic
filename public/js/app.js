@@ -8,6 +8,8 @@ const state = {
   matrixRows: [],
 };
 
+const SELECTED_SCENARIO_STORAGE_KEY = 'billing-discounts.selected-scenario-id';
+
 const DEFAULT_FORM = {
   initial_discount: 'D1',
   upgrade_path: 'A',
@@ -15,6 +17,14 @@ const DEFAULT_FORM = {
   replace_with: 'D3',
 };
 
+const ACTION_MATRIX_SUFFIX = {
+  inherit: 1,
+  same: 2,
+  replace: 3,
+  remove: 4,
+};
+
+const DAY_IN_SECONDS = 24 * 60 * 60;
 const STEP_COUNT = 6;
 const PRORATION_ADVANCE_DAYS = 15;
 
@@ -29,6 +39,27 @@ const escapeHtml = (value) =>
     .replaceAll("'", '&#39;');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const readPersistedScenarioId = () => {
+  try {
+    return window.localStorage.getItem(SELECTED_SCENARIO_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+};
+
+const persistScenarioId = (scenarioId) => {
+  try {
+    if (scenarioId) {
+      window.localStorage.setItem(SELECTED_SCENARIO_STORAGE_KEY, scenarioId);
+      return;
+    }
+
+    window.localStorage.removeItem(SELECTED_SCENARIO_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures in restricted browser contexts.
+  }
+};
 
 const formatCurrency = (amount, currency = 'usd') => {
   if (amount == null || Number.isNaN(amount)) return '—';
@@ -62,86 +93,688 @@ const outcomeClass = (code) => {
   return `is-${code}`;
 };
 
-const buildMathBaseExpression = (term, fallbackCurrency = 'usd') => {
-  const currency = term.currency || fallbackCurrency;
-  const fullAmount = formatCurrency(term.full_amount, currency);
+const pluralize = (count, singular, plural = `${singular}s`) =>
+  Number(count) === 1 ? singular : plural;
 
-  if (term.discount_type === 'amount_off') {
-    return `(${fullAmount} - ${formatCurrency(term.discount_amount, currency)})`;
-  }
+const normalizeDateValue = (value) => {
+  if (value == null) return null;
 
-  if (term.discount_type === 'percent_off') {
-    return `(${fullAmount} × ${100 - term.percent_off}%)`;
-  }
+  const date =
+    typeof value === 'number'
+      ? new Date(value * 1000)
+      : new Date(value);
 
-  return fullAmount;
+  return Number.isNaN(date.getTime()) ? null : date;
 };
 
-const buildMathTermExpression = (term, fallbackCurrency = 'usd') => {
-  const baseExpression = buildMathBaseExpression(term, fallbackCurrency);
+const formatDate = (value) => {
+  const date = normalizeDateValue(value);
+  if (!date) return '—';
+
+  return new Intl.DateTimeFormat('en-US', {
+    dateStyle: 'medium',
+    timeZone: 'UTC',
+  }).format(date);
+};
+
+const getDaySpan = (startValue, endValue) => {
+  if (
+    typeof startValue !== 'number' ||
+    typeof endValue !== 'number' ||
+    endValue <= startValue
+  ) {
+    return null;
+  }
+
+  const days = (endValue - startValue) / DAY_IN_SECONDS;
+  return Number.isInteger(days) ? days : Number(days.toFixed(2));
+};
+
+const formatPeriodWindow = (startValue, endValue, dayCount = null) => {
+  const startLabel = formatDate(startValue);
+  const endLabel = formatDate(endValue);
+
+  if (startLabel === '—' || endLabel === '—') return '—';
+
+  const suffix =
+    dayCount == null || Number.isNaN(dayCount)
+      ? ''
+      : ` (${formatDayCount(dayCount)} ${pluralize(dayCount, 'day')})`;
+
+  return `${startLabel} → ${endLabel}${suffix}`;
+};
+
+const formatServicePeriodCadence = (discountState) => {
+  const interval = discountState?.service_period_interval;
+  const intervalCount = Number(discountState?.service_period_interval_count || 1);
+
+  if (!interval) return '—';
+
+  return `${intervalCount} ${pluralize(intervalCount, interval)}`;
+};
+
+const addIntervalToUtcDate = (date, interval, intervalCount = 1) => {
+  const next = new Date(date.getTime());
+  const count = Number(intervalCount || 1);
+
+  switch (interval) {
+    case 'day':
+      next.setUTCDate(next.getUTCDate() + count);
+      break;
+    case 'week':
+      next.setUTCDate(next.getUTCDate() + count * 7);
+      break;
+    case 'month':
+      next.setUTCMonth(next.getUTCMonth() + count);
+      break;
+    case 'year':
+      next.setUTCFullYear(next.getUTCFullYear() + count);
+      break;
+    default:
+      return null;
+  }
+
+  return next;
+};
+
+const resolveServicePeriodAnchor = (discountState) =>
+  discountState?.service_period_start_date ??
+  discountState?.service_period_anchored_at ??
+  discountState?.start ??
+  null;
+
+const getServicePeriodWindow = (discountState, targetSeconds) => {
+  if (
+    !discountState ||
+    discountState.tracking_type !== 'service_period' ||
+    typeof targetSeconds !== 'number'
+  ) {
+    return null;
+  }
+
+  const interval = discountState.service_period_interval;
+  const intervalCount = Number(discountState.service_period_interval_count || 1);
+  const anchorSeconds = resolveServicePeriodAnchor(discountState);
+  const iterationType = discountState.service_period_iterations_type;
+  const iterationCount = Number(discountState.service_period_iterations_count || 0);
+  const maxWindows =
+    iterationType === 'count' && iterationCount > 0 ? iterationCount : 240;
+
+  if (!interval || typeof anchorSeconds !== 'number') {
+    return null;
+  }
+
+  let windowStart = new Date(anchorSeconds * 1000);
+
+  for (let index = 0; index < maxWindows; index += 1) {
+    const windowEnd = addIntervalToUtcDate(windowStart, interval, intervalCount);
+
+    if (!windowEnd) {
+      return null;
+    }
+
+    const startSeconds = Math.floor(windowStart.getTime() / 1000);
+    const endSeconds = Math.floor(windowEnd.getTime() / 1000);
+
+    if (targetSeconds >= startSeconds && targetSeconds < endSeconds) {
+      return {
+        start: startSeconds,
+        end: endSeconds,
+        day_count: getDaySpan(startSeconds, endSeconds),
+      };
+    }
+
+    if (targetSeconds < startSeconds) {
+      return null;
+    }
+
+    windowStart = windowEnd;
+  }
+
+  return null;
+};
+
+const getRelatedChargeWindowDays = (term, allTerms = []) => {
+  if (!Array.isArray(allTerms) || !term?.plan_label) return null;
+
+  const matchingTerms = allTerms.filter(
+    (candidate) =>
+      candidate?.kind === term.kind &&
+      candidate?.plan_label === term.plan_label &&
+      candidate?.label === term.label &&
+      typeof candidate?.period_days === 'number'
+  );
+
+  const totalDays = matchingTerms.reduce(
+    (sum, candidate) => sum + (candidate.period_days || 0),
+    0
+  );
+
+  return totalDays > 0 ? totalDays : null;
+};
+
+const getMathBaseAmount = (term) => {
+  if (typeof term?.base_amount === 'number' && !Number.isNaN(term.base_amount)) {
+    return term.base_amount;
+  }
+
+  if (
+    typeof term?.undiscounted_amount === 'number' &&
+    !Number.isNaN(term.undiscounted_amount)
+  ) {
+    return term.undiscounted_amount;
+  }
+
+  if (typeof term?.full_amount === 'number' && !Number.isNaN(term.full_amount)) {
+    return term.full_amount;
+  }
+
+  return Math.abs(term?.amount || 0);
+};
+
+const buildMathBaseExpression = (term, fallbackCurrency = 'usd', context = {}) => {
+  const currency = term.currency || fallbackCurrency;
+  const baseAmount = getMathBaseAmount(term);
 
   if (
     term.is_proration &&
+    typeof term.full_amount === 'number' &&
     term.fraction_numerator_days != null &&
     term.fraction_denominator_days != null
   ) {
-    return `${baseExpression} × (${formatDayCount(term.fraction_numerator_days)} / ${formatDayCount(
-      term.fraction_denominator_days
-    )} days)`;
+    return `${formatCurrency(term.full_amount, currency)} × (${formatDayCount(
+      term.fraction_numerator_days
+    )} / ${formatDayCount(term.fraction_denominator_days)} days)`;
   }
 
-  return baseExpression;
-};
+  if (
+    term?.kind !== 'credit' &&
+    !term?.is_proration &&
+    typeof term?.full_amount === 'number' &&
+    typeof term?.period_days === 'number'
+  ) {
+    const relatedChargeWindowDays = getRelatedChargeWindowDays(term, context.terms);
 
-const buildMathHeadline = (math, fallbackCurrency = 'usd') =>
-  `${formatCurrency(math.total, math.currency || fallbackCurrency)} = ${math.terms
-    .map((term, index) => {
-      const amount = formatCurrency(
-        Math.abs(term.amount),
-        term.currency || math.currency || fallbackCurrency
+    if (
+      typeof relatedChargeWindowDays === 'number' &&
+      relatedChargeWindowDays > term.period_days
+    ) {
+      const expectedBaseAmount = Math.round(
+        (term.full_amount * term.period_days) / relatedChargeWindowDays
       );
 
-      if (index === 0) {
-        return term.amount < 0 ? `-${amount}` : amount;
+      if (Math.abs(expectedBaseAmount - baseAmount) <= 1) {
+        return `${formatCurrency(term.full_amount, currency)} × (${formatDayCount(
+          term.period_days
+        )} / ${formatDayCount(relatedChargeWindowDays)} days)`;
       }
+    }
+  }
 
-      return `${term.amount < 0 ? '-' : '+'} ${amount}`;
-    })
-    .join(' ')}`;
+  return formatCurrency(baseAmount, currency);
+};
 
-function renderMathBlock(math, fallbackCurrency = 'usd', title = 'Proration formula', compact = false) {
+const getTermVisibleDiscountAmount = (term) =>
+  Math.max((term?.line_discount_amount || 0) + (term?.embedded_discount_amount || 0), 0);
+
+const buildInlineDiscountExpression = (term, fallbackCurrency = 'usd', context = {}) => {
+  const currency = term.currency || fallbackCurrency;
+  const visibleDiscountAmount = getTermVisibleDiscountAmount(term);
+
+  if (visibleDiscountAmount <= 0) return null;
+
+  if (
+    term?.discount_type === 'amount_off' &&
+    typeof term?.discount_amount === 'number' &&
+    !Number.isNaN(term.discount_amount)
+  ) {
+    if (
+      term?.is_proration &&
+      typeof term?.fraction_numerator_days === 'number' &&
+      typeof term?.fraction_denominator_days === 'number' &&
+      term.fraction_denominator_days > 0
+    ) {
+      const expectedDiscountAmount = Math.round(
+        (term.discount_amount * term.fraction_numerator_days) / term.fraction_denominator_days
+      );
+
+      if (Math.abs(expectedDiscountAmount - visibleDiscountAmount) <= 1) {
+        return `${formatCurrency(term.discount_amount, currency)} × (${formatDayCount(
+          term.fraction_numerator_days
+        )} / ${formatDayCount(term.fraction_denominator_days)} days)`;
+      }
+    }
+
+    if (
+      context.discountState?.tracking_type === 'service_period' &&
+      typeof term?.period_start === 'number' &&
+      typeof term?.period_days === 'number'
+    ) {
+      const servicePeriodWindow = getServicePeriodWindow(
+        context.discountState,
+        term.period_start
+      );
+
+      if (servicePeriodWindow?.day_count) {
+        const expectedDiscountAmount = Math.round(
+          (term.discount_amount * term.period_days) / servicePeriodWindow.day_count
+        );
+
+        if (Math.abs(expectedDiscountAmount - visibleDiscountAmount) <= 1) {
+          if (
+            Math.abs(term.discount_amount - visibleDiscountAmount) <= 1 &&
+            Math.abs(servicePeriodWindow.day_count - term.period_days) <= 0.01
+          ) {
+            return formatCurrency(term.discount_amount, currency);
+          }
+
+          return `${formatCurrency(term.discount_amount, currency)} × (${formatDayCount(
+            term.period_days
+          )} / ${formatDayCount(servicePeriodWindow.day_count)} days in this SPC window)`;
+        }
+      }
+    }
+
+    if (Math.abs(term.discount_amount - visibleDiscountAmount) <= 1) {
+      return formatCurrency(term.discount_amount, currency);
+    }
+  }
+
+  if (
+    term?.discount_type === 'percent_off' &&
+    typeof term?.percent_off === 'number' &&
+    !Number.isNaN(term.percent_off)
+  ) {
+    const baseAmount = getUndiscountedAbsoluteAmount(term);
+    const expectedDiscountAmount = Math.round((baseAmount * term.percent_off) / 100);
+
+    if (Math.abs(expectedDiscountAmount - visibleDiscountAmount) <= 1) {
+      return `(${buildMathBaseExpression(term, fallbackCurrency, context)} × ${
+        term.percent_off
+      }%)`;
+    }
+  }
+
+  return null;
+};
+
+const buildEmbeddedDiscountDetail = (term, fallbackCurrency = 'usd') => {
+  if ((term?.embedded_discount_amount || 0) <= 0) return '';
+  if (buildInlineDiscountExpression(term, fallbackCurrency)) return '';
+
+  const currency = term.currency || fallbackCurrency;
+  const amount = formatCurrency(term.embedded_discount_amount, currency);
+
+  return term.kind === 'credit'
+    ? `This credit is smaller by ${amount} because the old plan was already discounted.`
+    : `This line already includes ${amount} of discount.`;
+};
+
+const getDisplayedTermAbsoluteAmount = (term) =>
+  Math.max(Math.abs(term?.amount || 0) - (term?.line_discount_amount || 0), 0);
+
+const buildMathTermResultLabel = (term, fallbackCurrency = 'usd') => {
+  const currency = term.currency || fallbackCurrency;
+  const displayedAmount = getDisplayedTermAbsoluteAmount(term);
+
+  if (term.kind === 'credit') {
+    return `${formatCurrency(displayedAmount, currency)} credit`;
+  }
+
+  if ((term?.line_discount_amount || 0) > 0) {
+    return `${formatCurrency(displayedAmount, currency)} on invoice`;
+  }
+
+  return formatCurrency(displayedAmount, currency);
+};
+
+const getDisplayedTermSignedAmount = (term) => {
+  const displayedAmount = getDisplayedTermAbsoluteAmount(term);
+  return term?.kind === 'credit' || (term?.amount || 0) < 0
+    ? -displayedAmount
+    : displayedAmount;
+};
+
+const buildMathTermExpression = (term, fallbackCurrency = 'usd', context = {}) => {
+  const currency = term.currency || fallbackCurrency;
+  const baseExpression = buildMathBaseExpression(term, fallbackCurrency, context);
+  const fragments = [baseExpression];
+  const inlineDiscountExpression = buildInlineDiscountExpression(
+    term,
+    fallbackCurrency,
+    context
+  );
+
+  if (inlineDiscountExpression) {
+    fragments.push(`- ${inlineDiscountExpression}`);
+  } else {
+    if ((term.line_discount_amount || 0) > 0) {
+      fragments.push(`- ${formatCurrency(term.line_discount_amount, currency)} discount`);
+    }
+
+    if ((term.embedded_discount_amount || 0) > 0) {
+      fragments.push(
+        `- ${formatCurrency(term.embedded_discount_amount, currency)} ${
+          term.kind === 'credit' ? 'reduced credit' : 'discount'
+        }`
+      );
+    }
+  }
+
+  return fragments.join(' ');
+};
+
+const buildServicePeriodTermDetail = (term, context = {}) => {
+  if (
+    context.discountState?.tracking_type !== 'service_period' ||
+    typeof term?.period_start !== 'number'
+  ) {
+    return '';
+  }
+
+  const servicePeriodWindow = getServicePeriodWindow(context.discountState, term.period_start);
+  if (!servicePeriodWindow) {
+    return '';
+  }
+
+  const label = formatPeriodWindow(
+    servicePeriodWindow.start,
+    servicePeriodWindow.end,
+    servicePeriodWindow.day_count
+  );
+
+  return label === '—' ? '' : `SPC window: ${label}`;
+};
+
+const buildMathHeadline = (math, fallbackCurrency = 'usd') => {
+  const currency = math.currency || fallbackCurrency;
+  const parts = math.terms.map((term, index) => {
+    const signedAmount = getDisplayedTermSignedAmount(term);
+    const amountLabel = term.kind === 'credit'
+      ? `${formatCurrency(Math.abs(signedAmount), term.currency || currency)} credit`
+      : formatCurrency(Math.abs(signedAmount), term.currency || currency);
+
+    if (index === 0) {
+      return signedAmount < 0 ? `-${amountLabel}` : amountLabel;
+    }
+
+    return `${signedAmount < 0 ? '-' : '+'} ${amountLabel}`;
+  });
+
+  const displayedTermsTotal = (math.terms || []).reduce(
+    (total, term) => total + getDisplayedTermSignedAmount(term),
+    0
+  );
+  const headlineResidual = displayedTermsTotal - (math.total || 0);
+
+  if (Math.abs(headlineResidual) > 1) {
+    parts.push(
+      `${headlineResidual > 0 ? '-' : '+'} ${formatCurrency(
+        Math.abs(headlineResidual),
+        currency
+      )} invoice adjustment`
+    );
+  }
+
+  return `${formatCurrency(math.total, currency)} = ${parts.join(' ')}`;
+};
+
+const getTermWindowLabel = (term) =>
+  formatPeriodWindow(
+    term?.period_start_at || term?.period_start,
+    term?.period_end_at || term?.period_end,
+    term?.period_days ?? term?.fraction_numerator_days ?? null
+  );
+
+const hasVisibleTermDiscount = (term) =>
+  (term?.line_discount_amount || 0) > 0 ||
+  (term?.embedded_discount_amount || 0) > 0 ||
+  (term?.invoice_total_discount_effect || 0) > 0;
+
+const getUndiscountedAbsoluteAmount = (term) => {
+  if (term?.base_amount != null) {
+    return term.base_amount;
+  }
+
+  if (term?.undiscounted_amount != null) {
+    return term.undiscounted_amount;
+  }
+
+  if (
+    typeof term?.full_amount !== 'number' ||
+    Number.isNaN(term.full_amount)
+  ) {
+    return Math.abs(term?.amount || 0);
+  }
+
+  if (
+    term?.is_proration &&
+    typeof term?.fraction_numerator_days === 'number' &&
+    typeof term?.fraction_denominator_days === 'number' &&
+    term.fraction_denominator_days > 0
+  ) {
+    return Math.round(
+      (term.full_amount * term.fraction_numerator_days) / term.fraction_denominator_days
+    );
+  }
+
+  return term.full_amount;
+};
+
+function analyzeUpgradeMath(math, invoiceLevelDiscountFallback = 0) {
+  if (!math?.terms?.length) return null;
+
+  const invoiceLevelDiscountAmount =
+    math.invoice_level_discount_amount ?? invoiceLevelDiscountFallback ?? 0;
+  const terms = math.terms.map((term) => {
+    const lineDiscountAmount = term.line_discount_amount || 0;
+    const embeddedDiscountAmount =
+      term.embedded_discount_amount ??
+      Math.max(
+        getUndiscountedAbsoluteAmount(term) - Math.abs(term.amount || 0) - lineDiscountAmount,
+        0
+      );
+    const invoiceLevelDiscountEffect =
+      term.invoice_level_discount_effect ??
+      (term.kind === 'credit' ? -lineDiscountAmount : lineDiscountAmount);
+
+    return {
+      ...term,
+      line_discount_amount: lineDiscountAmount,
+      undiscounted_amount: getUndiscountedAbsoluteAmount(term),
+      embedded_discount_amount: embeddedDiscountAmount,
+      invoice_level_discount_effect: invoiceLevelDiscountEffect,
+      invoice_total_discount_effect:
+        term.invoice_total_discount_effect ??
+        invoiceLevelDiscountEffect +
+          (term.kind === 'credit' ? -embeddedDiscountAmount : embeddedDiscountAmount),
+    };
+  });
+
+  const embeddedChargeDiscountAmount =
+    math.embedded_charge_discount_amount ??
+    terms
+      .filter((term) => term.kind !== 'credit')
+      .reduce((total, term) => total + (term.embedded_discount_amount || 0), 0);
+
+  const embeddedCreditDiscountAmount =
+    math.embedded_credit_discount_amount ??
+    terms
+      .filter((term) => term.kind === 'credit')
+      .reduce((total, term) => total + (term.embedded_discount_amount || 0), 0);
+
+  const embeddedDiscountAmount =
+    math.embedded_discount_amount ??
+    embeddedChargeDiscountAmount + embeddedCreditDiscountAmount;
+
+  const grossDiscountAmount =
+    math.gross_discount_amount ?? invoiceLevelDiscountAmount + embeddedDiscountAmount;
+
+  const netDiscountEffect =
+    math.net_discount_effect ??
+    terms.reduce(
+      (total, term) => total + (term.invoice_total_discount_effect || 0),
+      0
+    );
+
+  return {
+    ...math,
+    invoice_level_discount_amount: invoiceLevelDiscountAmount,
+    embedded_charge_discount_amount: embeddedChargeDiscountAmount,
+    embedded_credit_discount_amount: embeddedCreditDiscountAmount,
+    embedded_discount_amount: embeddedDiscountAmount,
+    gross_discount_amount: grossDiscountAmount,
+    net_discount_effect: netDiscountEffect,
+    terms,
+  };
+}
+
+function buildMathWindowContext(math) {
+  const chargeTerms = (math?.terms || []).filter(
+    (term) =>
+      term.kind !== 'credit' &&
+      (term.period_start_at || term.period_start) &&
+      (term.period_end_at || term.period_end)
+  );
+
+  const uniqueWindows = Array.from(
+    new Set(
+      chargeTerms.map(
+        (term) =>
+          `${term.period_start_at || term.period_start}|${term.period_end_at || term.period_end}`
+      )
+    )
+  );
+
+  if (uniqueWindows.length <= 1) {
+    return null;
+  }
+
+  const discountedChargeCount = chargeTerms.filter(hasVisibleTermDiscount).length;
+
+  if (
+    discountedChargeCount > 0 &&
+    discountedChargeCount < chargeTerms.length
+  ) {
+    return `Stripe split the upgraded plan charge into ${uniqueWindows.length} date windows. Only some windows are still discount-eligible, so later windows can be full price.`;
+  }
+
+  return `Stripe split the upgraded plan charge into ${uniqueWindows.length} date windows. Each row below covers a different service window.`;
+}
+
+function renderMathBlock(
+  math,
+  fallbackCurrency = 'usd',
+  title = 'Proration formula',
+  compact = false,
+  { invoiceLevelDiscountFallback = 0, discountState = null } = {}
+) {
   if (!math?.terms?.length) return '';
+
+  const analyzedMath =
+    analyzeUpgradeMath(math, invoiceLevelDiscountFallback) || math;
+  const currency = analyzedMath.currency || fallbackCurrency;
+  const windowContext = buildMathWindowContext(analyzedMath);
+  const renderContext = {
+    terms: analyzedMath.terms,
+    discountState,
+  };
+  const metricRows = [
+    ['Net effect on invoice total', formatCurrency(analyzedMath.net_discount_effect, currency)],
+    ['Gross discounted amounts', formatCurrency(analyzedMath.gross_discount_amount, currency)],
+    ['Invoice-level discount', formatCurrency(analyzedMath.invoice_level_discount_amount, currency)],
+  ];
+
+  if ((analyzedMath.embedded_charge_discount_amount || 0) > 0) {
+    metricRows.push([
+      'Embedded charge savings',
+      formatCurrency(analyzedMath.embedded_charge_discount_amount, currency),
+    ]);
+  }
+
+  if ((analyzedMath.embedded_credit_discount_amount || 0) > 0) {
+    metricRows.push([
+      'Reduced unused-plan credit',
+      formatCurrency(analyzedMath.embedded_credit_discount_amount, currency),
+    ]);
+  }
 
   return `
     <div class="${compact ? 'summary-math' : 'invoice-math'}">
       <p class="invoice-lines-title">${escapeHtml(title)}</p>
-      <div class="formula-block ${compact ? 'formula-block-compact' : ''}">
-        <code>${escapeHtml(buildMathHeadline(math, fallbackCurrency))}</code>
+      <div class="math-metrics ${compact ? 'math-metrics-compact' : ''}">
+        ${metricRows
+          .map(
+            ([label, value]) => `
+              <div class="math-metric ${compact ? 'math-metric-compact' : ''}">
+                <span>${escapeHtml(label)}</span>
+                <strong>${escapeHtml(value)}</strong>
+              </div>
+            `
+          )
+          .join('')}
       </div>
+      <div class="formula-block ${compact ? 'formula-block-compact' : ''}">
+        <code>${escapeHtml(buildMathHeadline(analyzedMath, fallbackCurrency))}</code>
+      </div>
+      ${
+        windowContext
+          ? `<p class="formula-context">${escapeHtml(windowContext)}</p>`
+          : ''
+      }
       <div class="formula-list ${compact ? 'formula-list-compact' : ''}">
-        ${math.terms
+        ${analyzedMath.terms
           .map(
             (term) => `
               <div class="formula-item ${compact ? 'formula-item-compact' : ''}">
                 <strong>${escapeHtml(term.label)}</strong>
+                ${
+                  getTermWindowLabel(term) !== '—'
+                    ? `<p class="formula-window">${escapeHtml(
+                        `Service window: ${getTermWindowLabel(term)}`
+                      )}</p>`
+                    : ''
+                }
                 <p>${escapeHtml(
-                  `${buildMathTermExpression(term, fallbackCurrency)} = ${
-                    term.kind === 'credit'
-                      ? `${formatCurrency(
-                          Math.abs(term.amount),
-                          term.currency || fallbackCurrency
-                        )} credit`
-                      : formatCurrency(term.amount, term.currency || fallbackCurrency)
-                  }`
+                  `${buildMathTermExpression(term, fallbackCurrency, renderContext)} = ${buildMathTermResultLabel(
+                    term,
+                    fallbackCurrency
+                  )}`
                 )}</p>
+                ${
+                  buildServicePeriodTermDetail(term, renderContext)
+                    ? `<p>${escapeHtml(buildServicePeriodTermDetail(term, renderContext))}</p>`
+                    : ''
+                }
+                ${
+                  term.line_discount_amount > 0
+                    ? `<p>${escapeHtml(
+                        `Invoice-level discount allocated to this line: ${formatCurrency(
+                          term.line_discount_amount,
+                          term.currency || fallbackCurrency
+                        )}`
+                      )}</p>`
+                    : ''
+                }
+                ${
+                  term.embedded_discount_amount > 0
+                    ? (() => {
+                        const detail = buildEmbeddedDiscountDetail(
+                          term,
+                          fallbackCurrency
+                        );
+                        return detail ? `<p>${escapeHtml(detail)}</p>` : '';
+                      })()
+                    : ''
+                }
               </div>
             `
           )
           .join('')}
       </div>
       ${
-        math.note
-          ? `<p class="invoice-note">${escapeHtml(math.note)}</p>`
+        analyzedMath.note
+          ? `<p class="invoice-note">${escapeHtml(analyzedMath.note)}</p>`
           : ''
       }
     </div>
@@ -319,9 +952,164 @@ function readScenarioForm() {
   };
 }
 
+function getPriceConfigByKey(priceKey) {
+  return state.config?.prices?.find((price) => price.key === priceKey) || null;
+}
+
+function getCouponConfigByCode(couponCode) {
+  if (!couponCode || couponCode === 'none') return null;
+  return state.config?.coupons?.find((coupon) => coupon.code === couponCode) || null;
+}
+
+function getPathConfigByCode(pathCode) {
+  return state.config?.upgrade_paths?.find((path) => path.code === pathCode) || null;
+}
+
+function formatExamplePriceId(priceKey) {
+  return getPriceConfigByKey(priceKey)?.id || `<${priceKey || 'upgraded-plan'}-price-id>`;
+}
+
+function formatExampleCouponId(couponCode, placeholder) {
+  if (!couponCode || couponCode === 'none') {
+    return placeholder;
+  }
+
+  return getCouponConfigByCode(couponCode)?.id || `<${couponCode}-coupon-id>`;
+}
+
+function buildActionInfoCode({ actionKey, config }) {
+  const path = getPathConfigByCode(config.upgrade_path) || {
+    code: config.upgrade_path,
+    upgraded_plan_key: 'upgraded-plan',
+  };
+  const lines = [
+    'const updated = await stripe.subscriptions.update(subscription.id, {',
+    '  items: [',
+    '    {',
+    '      id: subscription.items.data[0].id,',
+    `      price: '${formatExamplePriceId(path.upgraded_plan_key)}',`,
+    '    },',
+    '  ],',
+    "  payment_behavior: 'error_if_incomplete',",
+    "  proration_behavior: 'always_invoice',",
+  ];
+
+  if (path.code === 'B') {
+    lines.push("  billing_cycle_anchor: 'now',");
+  }
+
+  switch (actionKey) {
+    case 'inherit':
+      lines.push('  // discounts omitted: keep the current subscription discount attached');
+      break;
+    case 'same':
+      lines.push('  // explicit re-apply of the current coupon');
+      lines.push(
+        `  discounts: [{ coupon: '${formatExampleCouponId(
+          config.initial_discount,
+          '<current-coupon-id>'
+        )}' }],`
+      );
+      break;
+    case 'replace':
+      lines.push('  // replace the current discount with a different coupon');
+      lines.push(
+        `  discounts: [{ coupon: '${formatExampleCouponId(
+          config.replace_with,
+          '<replacement-coupon-id>'
+        )}' }],`
+      );
+      break;
+    case 'remove':
+      lines.push('  // clear any subscription discount on the update');
+      lines.push('  discounts: [],');
+      break;
+    default:
+      break;
+  }
+
+  lines.push('});');
+  return lines.join('\n');
+}
+
+function buildActionInfoExamples(config) {
+  const initialCoupon = getCouponConfigByCode(config.initial_discount);
+  const replacementCoupon = getCouponConfigByCode(config.replace_with);
+
+  return [
+    {
+      actionKey: 'inherit',
+      title: 'Inherit',
+      description:
+        'Do not send the discounts field. Stripe keeps the existing subscription discount as-is.',
+      note: initialCoupon
+        ? `Use this when you want ${initialCoupon.code} to continue without resetting it. In the matrix this is the -1 scenario.`
+        : 'With no Day 0 discount selected, omitting discounts leaves the upgraded subscription undiscounted.',
+      code: buildActionInfoCode({ actionKey: 'inherit', config }),
+    },
+    {
+      actionKey: 'same',
+      title: 'Keep Same Discount',
+      description:
+        'Send the same coupon again inside discounts[]. Stripe treats this as an explicit re-apply, not as inherit-by-default.',
+      note: initialCoupon
+        ? `This example re-sends ${initialCoupon.code} (${initialCoupon.id || 'coupon id missing'}). In the matrix this is the -2 scenario.`
+        : 'This action only makes sense when the subscription already started with D1, D2, D3, or D4.',
+      code: buildActionInfoCode({ actionKey: 'same', config }),
+    },
+    {
+      actionKey: 'replace',
+      title: 'Replace Discount',
+      description:
+        'Send a different coupon in discounts[]. The old discount is replaced by the new one on the same update call.',
+      note: replacementCoupon
+        ? `This example swaps to ${replacementCoupon.code} (${replacementCoupon.id || 'coupon id missing'}). In the matrix this is the -3 scenario.`
+        : 'Choose a replacement coupon to see a concrete swap example.',
+      code: buildActionInfoCode({ actionKey: 'replace', config }),
+    },
+    {
+      actionKey: 'remove',
+      title: 'Remove Discount',
+      description:
+        'Send discounts: [] to actively clear the subscription discount. This is different from omitting the field.',
+      note: 'Use this when the upgraded plan should have no discount at all. In the matrix this is the -4 scenario.',
+      code: buildActionInfoCode({ actionKey: 'remove', config }),
+    },
+  ];
+}
+
+function applyScenarioConfigToForm(config) {
+  if (!config) return;
+
+  const setRadioValue = (name, value) => {
+    const input = Array.from(document.querySelectorAll(`input[name="${name}"]`)).find(
+      (candidate) => candidate.value === value
+    );
+
+    if (input) {
+      input.checked = true;
+    }
+  };
+
+  setRadioValue('initial_discount', config.initial_discount);
+  setRadioValue('upgrade_path', config.upgrade_path);
+  setRadioValue('discount_action', config.discount_action);
+
+  if (config.replace_with) {
+    byId('replace_with').value = config.replace_with;
+  }
+
+  syncReplaceVisibility();
+}
+
 function syncReplaceVisibility() {
   const showReplace = readFormValue('discount_action') === 'replace';
   byId('replace-wrap').classList.toggle('is-hidden', !showReplace);
+  updateLoadLastRunButton();
+
+  if (!byId('action-info-modal').classList.contains('is-hidden')) {
+    openActionInfoModal();
+  }
 }
 
 function setActiveView(view) {
@@ -363,6 +1151,49 @@ function getSelectedRecord() {
   );
 }
 
+function getScenarioCodeForConfig(config) {
+  return (
+    state.config?.all_scenarios?.find(
+      (scenario) =>
+        scenario.initial_discount === config.initial_discount &&
+        scenario.upgrade_path === config.upgrade_path &&
+        scenario.discount_action === config.discount_action &&
+        (scenario.replace_with || null) ===
+          (config.discount_action === 'replace' ? config.replace_with || null : null)
+    )?.scenario_code || null
+  );
+}
+
+function getCachedRowForConfig(config) {
+  const scenarioCode = getScenarioCodeForConfig(config);
+  if (!scenarioCode) return null;
+
+  const row = findMatrixRowByScenarioCode(scenarioCode);
+  return row?.record ? row : null;
+}
+
+function getLatestCachedScenarioRow() {
+  return (
+    [...state.matrixRows]
+      .filter((row) => row.record?.scenario_id)
+      .sort((left, right) =>
+        String(right.record?.updated_at || '').localeCompare(String(left.record?.updated_at || ''))
+      )[0] || null
+  );
+}
+
+function updateLoadLastRunButton() {
+  const button = byId('load-last-run-button');
+  if (!button) return;
+
+  const cachedRow = state.config ? getCachedRowForConfig(readScenarioForm()) : null;
+  button.disabled =
+    !cachedRow?.record?.scenario_id || state.isRunningSingle || state.isRunningAll;
+  button.title = cachedRow?.record?.scenario_id
+    ? `Load cached ${cachedRow.record.scenario_code}`
+    : 'No cached run exists yet for the selected scenario';
+}
+
 function syncButtons() {
   const hasResults = state.matrixRows.some((row) => row.status === 'done' || row.status === 'error');
   const selectedRecord = getSelectedRecord();
@@ -377,6 +1208,19 @@ function syncButtons() {
   byId('cleanup-button').disabled =
     !selectedRecord?.scenario_id || cleanupFinished || state.isRunningSingle || state.isRunningAll;
   byId('copy-csv-button').disabled = !hasResults;
+  updateLoadLastRunButton();
+}
+
+function getDiscountNote(discountState) {
+  if (!discountState?.active) {
+    return discountState?.note || 'No discount active.';
+  }
+
+  if (discountState.tracking_type === 'service_period') {
+    return `Preview service-period coupons use the coupon's own service_period cadence, not duration_in_months and not the plan interval. The rows below show the configured SPC cadence plus observed discounted billing invoices so you can compare them against the actual invoice timeline.`;
+  }
+
+  return discountState.note || 'No discount active.';
 }
 
 function renderDiscountCard(discountState, title) {
@@ -393,14 +1237,28 @@ function renderDiscountCard(discountState, title) {
 
   const rows = [
     ['Coupon', discountState.coupon],
-    ['Tracking', discountState.tracking_type === 'service_period' ? 'Service period' : 'Calendar window'],
+    ['Tracking', discountState.tracking_type === 'service_period' ? 'Preview service period' : 'Calendar window'],
     ['Started', formatDateTime(discountState.start_at)],
   ];
 
   if (discountState.tracking_type === 'service_period') {
-    rows.push(['Configured cycles', String(discountState.configured_cycles)]);
-    rows.push(['Consumed cycles', String(discountState.consumed_cycles)]);
-    rows.push(['Remaining est.', String(discountState.approx_remaining_cycles)]);
+    rows.push(['Service period cadence', formatServicePeriodCadence(discountState)]);
+    rows.push([
+      'Iteration mode',
+      discountState.service_period_iterations_type || '—',
+    ]);
+    rows.push([
+      'Configured service periods',
+      discountState.service_period_iterations_count == null
+        ? '—'
+        : String(discountState.service_period_iterations_count),
+    ]);
+    rows.push([
+      'Observed discounted billing invoices',
+      discountState.observed_discounted_billing_invoices == null
+        ? '—'
+        : String(discountState.observed_discounted_billing_invoices),
+    ]);
   } else {
     rows.push(['Ends', formatDateTime(discountState.end_at)]);
     rows.push([
@@ -424,12 +1282,12 @@ function renderDiscountCard(discountState, title) {
           )
           .join('')}
       </dl>
-      <p class="discount-note">${escapeHtml(discountState.note || '')}</p>
+      <p class="discount-note">${escapeHtml(getDiscountNote(discountState))}</p>
     </article>
   `;
 }
 
-function renderInvoiceCard(invoice, title) {
+function renderInvoiceCard(invoice, title, { discountState = null } = {}) {
   if (!invoice) return '';
 
   const rows = [
@@ -443,7 +1301,16 @@ function renderInvoiceCard(invoice, title) {
   ];
 
   const hasProrationLines = invoice.line_items?.some((line) => line.proration);
-  const mathMarkup = renderMathBlock(invoice.math, invoice.currency, 'Proration formula');
+  const mathMarkup = renderMathBlock(
+    invoice.math,
+    invoice.currency,
+    'Proration formula',
+    false,
+    {
+      invoiceLevelDiscountFallback: invoice.discount_applied ?? 0,
+      discountState,
+    }
+  );
   const lineItemsMarkup = Array.isArray(invoice.line_items) && invoice.line_items.length
     ? `
         <div class="invoice-lines">
@@ -456,6 +1323,17 @@ function renderInvoiceCard(invoice, title) {
                     <div class="invoice-line-copy">
                       <strong>${formatCurrency(line.amount, line.currency || invoice.currency)}</strong>
                       <p>${escapeHtml(line.description || line.type || line.id)}</p>
+                      ${
+                        line.period?.start && line.period?.end
+                          ? `<p>${escapeHtml(
+                              `Service window: ${formatPeriodWindow(
+                                line.period.start,
+                                line.period.end,
+                                getDaySpan(line.period.start, line.period.end)
+                              )}`
+                            )}</p>`
+                          : ''
+                      }
                     </div>
                     <span class="pill">
                       ${escapeHtml(
@@ -561,7 +1439,11 @@ function renderSummaryCard(record) {
     summary.upgrade_proration_math,
     'usd',
     'Upgrade proration math',
-    true
+    true,
+    {
+      invoiceLevelDiscountFallback: record.matrix_row?.discount_on_invoice ?? 0,
+      discountState: summary.discount_after_upgrade || null,
+    }
   );
 
   node.className = 'panel summary-card';
@@ -655,12 +1537,25 @@ function renderStepBody(step) {
   }
 
   const invoiceCards = [];
-  if (result.invoice) invoiceCards.push(renderInvoiceCard(result.invoice, 'Invoice summary'));
+  if (result.invoice) {
+    invoiceCards.push(
+      renderInvoiceCard(result.invoice, 'Invoice summary', {
+        discountState:
+          result.discount_state_after ||
+          result.discount_state ||
+          result.discount_state_before ||
+          null,
+      })
+    );
+  }
   if (result.initial_invoice) {
     invoiceCards.push(
       renderInvoiceCard(
         result.initial_invoice,
-        `Initial invoice at Day ${PRORATION_ADVANCE_DAYS}`
+        `Initial invoice at Day ${PRORATION_ADVANCE_DAYS}`,
+        {
+          discountState: result.discount_state || result.discount_state_before || null,
+        }
       )
     );
   }
@@ -721,6 +1616,7 @@ function renderTimeline(record) {
 function renderScenarioRecord(record) {
   state.lastScenarioRecord = record;
   state.selectedScenarioId = record.scenario_id;
+  persistScenarioId(record.scenario_id);
   byId('view-title').textContent = `Scenario View · ${record.scenario_code || record.scenario_id}`;
 
   if (record.status === 'running' || record.status === 'queued') {
@@ -749,6 +1645,7 @@ function renderScenarioRecord(record) {
       'The scenario failed. Review the recorded steps and error details below.';
   }
 
+  upsertMatrixRowRecord(record);
   renderSummaryCard(record);
   renderTimeline(record);
   syncButtons();
@@ -756,6 +1653,151 @@ function renderScenarioRecord(record) {
 
 function formatMatrixMoney(value) {
   return value == null ? '—' : formatCurrency(value);
+}
+
+function findMatrixRowByScenarioCode(scenarioCode) {
+  return state.matrixRows.find((row) => row.scenario_code === scenarioCode);
+}
+
+function upsertMatrixRowRecord(record) {
+  if (!record?.scenario_code) return;
+
+  const row = findMatrixRowByScenarioCode(record.scenario_code);
+  if (!row) return;
+
+  row.record = record;
+  row.source = 'live';
+  row.errorMessage = record.error?.message || null;
+
+  if (record.status === 'completed') {
+    row.status = 'done';
+  } else if (record.status === 'failed') {
+    row.status = 'error';
+  } else if (record.status === 'running' || record.status === 'queued') {
+    row.status = 'running';
+  }
+
+  renderMatrixTable();
+}
+
+function buildMatrixOutcomeLabel(record, row) {
+  const outcome = record?.summary?.discount_outcome;
+  const afterDiscountState = record?.summary?.discount_after_upgrade;
+
+  if (!outcome) {
+    return row.record?.matrix_row?.discount_carried || '—';
+  }
+
+  switch (outcome.code) {
+    case 'carried':
+      if (afterDiscountState?.tracking_type === 'service_period') {
+        return 'Carried (SPC active)';
+      }
+      if (afterDiscountState?.days_left != null) {
+        return `Carried (${afterDiscountState.days_left}d left)`;
+      }
+      return 'Carried';
+    case 'reset':
+      return 'Reset';
+    case 'replaced':
+      return outcome.label || 'Replaced';
+    case 'removed':
+      return 'Removed';
+    case 'applied':
+      return 'Applied on upgrade';
+    default:
+      return row.record?.matrix_row?.discount_carried || 'No discount';
+  }
+}
+
+function getMatrixDiscountSummary(record) {
+  const analysis = analyzeUpgradeMath(
+    record?.summary?.upgrade_proration_math,
+    record?.matrix_row?.discount_on_invoice ?? 0
+  );
+
+  if (!analysis) {
+    const fallbackAmount = record?.matrix_row?.discount_on_invoice;
+    return {
+      main: formatMatrixMoney(fallbackAmount),
+      sub: '',
+    };
+  }
+
+  const currency = analysis.currency || 'usd';
+  let sub = '';
+
+  if (analysis.gross_discount_amount > analysis.net_discount_effect) {
+    sub = `gross ${formatCurrency(analysis.gross_discount_amount, currency)}`;
+  } else if (analysis.embedded_discount_amount > 0 && analysis.invoice_level_discount_amount > 0) {
+    sub = 'invoice + lines';
+  } else if (analysis.embedded_discount_amount > 0) {
+    sub = 'baked into lines';
+  } else if (analysis.invoice_level_discount_amount > 0) {
+    sub = 'invoice-level';
+  }
+
+  return {
+    main: `${formatCurrency(analysis.net_discount_effect, currency)} net`,
+    sub,
+    analysis,
+  };
+}
+
+function renderMatrixDiscountCell(record) {
+  const summary = getMatrixDiscountSummary(record);
+
+  if (!summary.sub) {
+    return `<span>${escapeHtml(summary.main)}</span>`;
+  }
+
+  return `
+    <div class="matrix-money-stack">
+      <strong>${escapeHtml(summary.main)}</strong>
+      <span>${escapeHtml(summary.sub)}</span>
+    </div>
+  `;
+}
+
+function renderMatrixScenarioCell(row) {
+  if (!row.record?.scenario_id || !row.record?.scenario_code) {
+    return escapeHtml(row.scenario_code);
+  }
+
+  return `
+    <button
+      type="button"
+      class="scenario-button matrix-amount-button"
+      data-scenario-id="${escapeHtml(row.record.scenario_id)}"
+    >
+      <strong>${escapeHtml(row.record.scenario_code)}</strong>
+      <span>View scenario</span>
+    </button>
+  `;
+}
+
+function renderMatrixUpgradeInvoiceCell(row, matrix) {
+  const amount = matrix?.upgrade_invoice;
+
+  if (amount == null) {
+    return '—';
+  }
+
+  if (!row.record?.scenario_id) {
+    return formatMatrixMoney(amount);
+  }
+
+  return `
+    <button
+      type="button"
+      class="matrix-amount-button"
+      data-action="invoice-math"
+      data-scenario-id="${escapeHtml(row.record.scenario_id)}"
+    >
+      <strong>${escapeHtml(formatCurrency(amount))}</strong>
+      <span>View calc</span>
+    </button>
+  `;
 }
 
 function updateMatrixMetrics() {
@@ -793,18 +1835,15 @@ function renderMatrixTable() {
         lastCell = `<span class="row-status is-error">${escapeHtml(
           row.errorMessage || record?.error?.message || 'Error'
         )}</span>`;
-      } else if (row.status === 'done' && matrix) {
+      } else if (row.status === 'done' && record) {
+        const outcomeCode =
+          record.summary?.discount_outcome?.code || matrix?.discount_outcome_code;
         lastCell = `<span class="row-status is-done ${outcomeClass(
-          matrix.discount_outcome_code
-        )}">${escapeHtml(matrix.discount_carried)}</span>`;
+          outcomeCode
+        )}">${escapeHtml(buildMatrixOutcomeLabel(record, row))}</span>`;
       }
 
-      const scenarioCell =
-        row.record?.scenario_code
-          ? `<button type="button" class="scenario-button" data-scenario-id="${escapeHtml(
-              row.record.scenario_id
-            )}">${escapeHtml(row.record.scenario_code)}</button>`
-          : escapeHtml(row.scenario_code);
+      const scenarioCell = renderMatrixScenarioCell(row);
 
       return `
         <tr>
@@ -812,8 +1851,8 @@ function renderMatrixTable() {
           <td>${escapeHtml(matrix?.path || row.upgrade_path)}</td>
           <td>${escapeHtml(matrix?.initial_discount || row.initial_discount)}</td>
           <td>${escapeHtml(matrix?.action || row.discount_action)}</td>
-          <td>${formatMatrixMoney(matrix?.upgrade_invoice)}</td>
-          <td>${formatMatrixMoney(matrix?.discount_on_invoice)}</td>
+          <td>${renderMatrixUpgradeInvoiceCell(row, matrix)}</td>
+          <td>${record ? renderMatrixDiscountCell(record) : formatMatrixMoney(matrix?.discount_on_invoice)}</td>
           <td>${formatMatrixMoney(matrix?.next_invoice)}</td>
           <td>${lastCell}</td>
         </tr>
@@ -830,8 +1869,48 @@ function prepareMatrixRows() {
     status: 'queued',
     record: null,
     errorMessage: null,
+    source: null,
   }));
   renderMatrixTable();
+}
+
+function hydrateMatrixRowsFromCache() {
+  const cachedScenarios = Array.isArray(state.config?.cached_scenarios)
+    ? state.config.cached_scenarios
+    : [];
+  const ignoredCount = Number(state.config?.cache?.ignored_scenario_count || 0);
+
+  if (!cachedScenarios.length) {
+    if (ignoredCount > 0) {
+      byId('matrix-status').textContent = `Ignored ${ignoredCount} incompatible cached scenario results. Rerun scenarios to rebuild the cache for the current app behavior.`;
+    }
+    return;
+  }
+
+  const cachedByCode = new Map(
+    cachedScenarios.map((scenario) => [scenario.scenario_code, scenario])
+  );
+
+  state.matrixRows = state.matrixRows.map((row) => {
+    const cachedRecord = cachedByCode.get(row.scenario_code);
+
+    if (!cachedRecord) {
+      return row;
+    }
+
+    return {
+      ...row,
+      status: cachedRecord.status === 'failed' ? 'error' : 'done',
+      record: cachedRecord,
+      errorMessage: cachedRecord.error?.message || null,
+      source: 'cache',
+    };
+  });
+
+  renderMatrixTable();
+  byId('matrix-status').textContent = `Loaded ${cachedScenarios.length} cached scenario results from ${formatDateTime(
+    state.config.cached_scenarios_updated_at
+  )}.${ignoredCount > 0 ? ` Ignored ${ignoredCount} incompatible cached results from an older run schema.` : ''} Click any upgrade invoice amount to inspect the saved calculation, or rerun a scenario to refresh it.`;
 }
 
 async function pollScenarioUntilDone(scenarioId) {
@@ -931,7 +2010,7 @@ function buildCsvRows() {
     'Initial Discount',
     'Action',
     'Upgrade Invoice',
-    'Discount On Invoice',
+    'Discount Effect',
     'Next Invoice',
     'Discount Carried?',
     'Status',
@@ -940,6 +2019,7 @@ function buildCsvRows() {
 
   const rows = state.matrixRows.map((row) => {
     const matrix = row.record?.matrix_row;
+    const discountSummary = row.record ? getMatrixDiscountSummary(row.record) : null;
 
     return [
       row.record?.scenario_code || row.scenario_code,
@@ -947,9 +2027,9 @@ function buildCsvRows() {
       matrix?.initial_discount || row.initial_discount,
       matrix?.action || row.discount_action,
       matrix?.upgrade_invoice == null ? '' : String(matrix.upgrade_invoice / 100),
-      matrix?.discount_on_invoice == null ? '' : String(matrix.discount_on_invoice / 100),
+      discountSummary ? `${discountSummary.main}${discountSummary.sub ? ` (${discountSummary.sub})` : ''}` : '',
       matrix?.next_invoice == null ? '' : String(matrix.next_invoice / 100),
-      matrix?.discount_carried || '',
+      row.record ? buildMatrixOutcomeLabel(row.record, row) : '',
       row.status,
       row.errorMessage || row.record?.error?.message || '',
     ];
@@ -1011,6 +2091,7 @@ async function handleRunAll() {
       );
 
       row.record = data;
+      row.source = 'live';
 
       if (!ok || data.status === 'failed') {
         row.status = 'error';
@@ -1048,10 +2129,197 @@ async function handleRunAll() {
   });
   byId('run-status').textContent =
     'Matrix run completed. Click any scenario code in the table to inspect its detailed timeline.';
+  byId('matrix-status').textContent =
+    'Run-all completed. These results are cached locally and will be restored on the next page load.';
   syncButtons();
 }
 
-function handleMatrixClick(event) {
+async function ensureFullScenarioRecord(row) {
+  if (!row?.record?.scenario_id) {
+    return null;
+  }
+
+  if (Array.isArray(row.record.steps) && row.record.steps.length > 0) {
+    return row.record;
+  }
+
+  const { data } = await requestJson(`/api/scenarios/${row.record.scenario_id}`, {}, true);
+
+  if (data?.scenario_id) {
+    row.record = data;
+    row.errorMessage = data.error?.message || row.errorMessage || null;
+  }
+
+  return row.record;
+}
+
+async function loadCachedScenarioIntoView(row, { syncForm = false, note = null } = {}) {
+  if (!row?.record) return null;
+
+  const record = await ensureFullScenarioRecord(row);
+  if (!record) return null;
+
+  if (syncForm) {
+    applyScenarioConfigToForm(record.config);
+  }
+
+  renderScenarioRecord(record);
+  setActiveView('single');
+
+  if (note) {
+    byId('run-status').textContent = note;
+  }
+
+  return record;
+}
+
+async function restoreScenarioViewFromCache() {
+  const persistedScenarioId = readPersistedScenarioId();
+  let row = persistedScenarioId ? findMatrixRowByScenarioId(persistedScenarioId) : null;
+
+  if (!row?.record) {
+    row = getLatestCachedScenarioRow();
+  }
+
+  if (!row?.record) {
+    return;
+  }
+
+  await loadCachedScenarioIntoView(row, {
+    syncForm: true,
+    note: `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
+  });
+}
+
+function closeActionInfoModal() {
+  byId('action-info-modal').classList.add('is-hidden');
+  byId('action-info-body').innerHTML = '';
+}
+
+function openActionInfoModal() {
+  const config = readScenarioForm();
+  const path = getPathConfigByCode(config.upgrade_path) || {
+    code: config.upgrade_path,
+    label: `Path ${config.upgrade_path || '—'}`,
+    upgraded_plan_key: 'upgraded-plan',
+    billing_note: '',
+  };
+  const targetPrice = getPriceConfigByKey(path.upgraded_plan_key);
+  const initialCoupon = getCouponConfigByCode(config.initial_discount);
+  const replacementCoupon = getCouponConfigByCode(config.replace_with);
+  const examples = buildActionInfoExamples(config);
+
+  byId('action-info-title').textContent = `${path.code || 'Scenario'} · Discount action examples`;
+  byId('action-info-body').innerHTML = `
+    <div class="resource-pills modal-pills">
+      <span class="pill">${escapeHtml(path.label || `Path ${config.upgrade_path || '—'}`)}</span>
+      <span class="pill">Updated item price: ${escapeHtml(targetPrice?.id || '<upgraded-price-id>')}</span>
+      <span class="pill">Initial coupon: ${escapeHtml(initialCoupon ? `${initialCoupon.code} · ${initialCoupon.id || 'missing id'}` : 'none')}</span>
+      <span class="pill">Replace example: ${escapeHtml(replacementCoupon ? `${replacementCoupon.code} · ${replacementCoupon.id || 'missing id'}` : 'none selected')}</span>
+    </div>
+    <div class="action-info-map">
+      <strong>How to read the action suffixes</strong>
+      <p>All four examples below use the current form values and update the existing subscription item in place with <code>items: [{ id, price }]</code>.</p>
+      <p><code>-1</code> inherit, <code>-2</code> same, <code>-3</code> replace, <code>-4</code> remove. ${escapeHtml(
+        path.code === 'B'
+          ? "Path B also adds billing_cycle_anchor: 'now' because the yearly plan starts a new billing period immediately."
+          : 'Path A keeps the existing billing anchor and only changes the item price.'
+      )}</p>
+    </div>
+    <div class="action-info-grid">
+      ${examples
+        .map(
+          (example) => `
+            <article class="action-info-card ${
+              example.actionKey === config.discount_action ? 'is-selected' : ''
+            }">
+              <div class="action-info-card-header">
+                <div>
+                  <p class="eyebrow">Matrix suffix -${ACTION_MATRIX_SUFFIX[example.actionKey]}</p>
+                  <h4>${escapeHtml(example.title)}</h4>
+                </div>
+                ${
+                  example.actionKey === config.discount_action
+                    ? '<span class="pill is-good">Selected</span>'
+                    : ''
+                }
+              </div>
+              <p class="action-info-copy">${escapeHtml(example.description)}</p>
+              <p class="action-info-note">${escapeHtml(example.note)}</p>
+              <pre class="code-block action-info-code"><code>${escapeHtml(example.code)}</code></pre>
+            </article>
+          `
+        )
+        .join('')}
+    </div>
+  `;
+  byId('action-info-modal').classList.remove('is-hidden');
+}
+
+function closeInvoiceCalcModal() {
+  byId('invoice-calc-modal').classList.add('is-hidden');
+  byId('invoice-calc-body').innerHTML = '';
+}
+
+function openInvoiceCalcModal(record) {
+  if (!record?.summary) return;
+
+  const math = record.summary.upgrade_proration_math;
+  const matrix = record.matrix_row || {};
+  const discountSummary = getMatrixDiscountSummary(record);
+
+  byId('invoice-calc-title').textContent = `${record.scenario_code} · Upgrade invoice math`;
+  byId('invoice-calc-body').innerHTML = `
+    <div class="summary-stats modal-stats">
+      <div class="stat-card">
+        <span>Upgrade invoice total</span>
+        <strong>${formatCurrency(record.summary.upgrade_invoice_total)}</strong>
+      </div>
+      <div class="stat-card">
+        <span>Discount effect</span>
+        <strong>${escapeHtml(discountSummary.main)}</strong>
+      </div>
+      <div class="stat-card">
+        <span>Next invoice</span>
+        <strong>${formatCurrency(record.summary.next_invoice_total)}</strong>
+      </div>
+    </div>
+    <p class="modal-copy">
+      The matrix shows the net effect on the invoice total. Each row below now includes the exact
+      service window Stripe used, which is the key to understanding cases like B-D3-1 where the
+      upgraded plan is split into multiple date segments.
+    </p>
+    ${
+      math
+        ? renderMathBlock(math, math.currency || 'usd', 'Upgrade invoice calculation', false, {
+            invoiceLevelDiscountFallback: matrix.discount_on_invoice ?? 0,
+            discountState: record.summary.discount_after_upgrade || null,
+          })
+        : '<p class="summary-note">No saved proration math is available for this invoice.</p>'
+    }
+  `;
+  byId('invoice-calc-modal').classList.remove('is-hidden');
+}
+
+async function openMatrixScenarioInView(row) {
+  if (!row?.record) return;
+
+  await loadCachedScenarioIntoView(row, {
+    syncForm: true,
+    note: `Loaded cached ${row.record.scenario_code} into Scenario View.`,
+  });
+}
+
+async function handleMatrixClick(event) {
+  const amountButton = event.target.closest('[data-action="invoice-math"]');
+  if (amountButton) {
+    const row = findMatrixRowByScenarioId(amountButton.dataset.scenarioId);
+    if (row?.record) {
+      openInvoiceCalcModal(row.record);
+    }
+    return;
+  }
+
   const button = event.target.closest('.scenario-button');
   if (!button) return;
 
@@ -1060,9 +2328,21 @@ function handleMatrixClick(event) {
 
   if (!row?.record) return;
 
-  state.selectedScenarioId = scenarioId;
-  renderScenarioRecord(row.record);
-  setActiveView('single');
+  await openMatrixScenarioInView(row);
+}
+
+async function handleLoadLastRun() {
+  clearFormError();
+  const row = getCachedRowForConfig(readScenarioForm());
+
+  if (!row?.record) {
+    showFormError('No cached run exists yet for the selected scenario.');
+    return;
+  }
+
+  await loadCachedScenarioIntoView(row, {
+    note: `Showing cached last run for ${row.record.scenario_code}. Run it again only if you want fresh Stripe objects.`,
+  });
 }
 
 async function loadConfig() {
@@ -1072,6 +2352,8 @@ async function loadConfig() {
   renderCatalogSummary();
   renderConfiguratorOptions();
   prepareMatrixRows();
+  hydrateMatrixRowsFromCache();
+  await restoreScenarioViewFromCache();
 
   if (!state.config.can_run) {
     showFormError(
@@ -1086,10 +2368,30 @@ async function loadConfig() {
 function bindEvents() {
   byId('scenario-form').addEventListener('submit', handleRunScenario);
   byId('scenario-form').addEventListener('change', syncReplaceVisibility);
+  byId('discount-action-info-button').addEventListener('click', openActionInfoModal);
   byId('run-all-button').addEventListener('click', handleRunAll);
+  byId('load-last-run-button').addEventListener('click', handleLoadLastRun);
   byId('cleanup-button').addEventListener('click', handleCleanupSelected);
   byId('copy-csv-button').addEventListener('click', handleCopyCsv);
   byId('matrix-body').addEventListener('click', handleMatrixClick);
+  byId('action-info-close').addEventListener('click', closeActionInfoModal);
+  byId('action-info-modal').addEventListener('click', (event) => {
+    if (event.target === byId('action-info-modal')) {
+      closeActionInfoModal();
+    }
+  });
+  byId('invoice-calc-close').addEventListener('click', closeInvoiceCalcModal);
+  byId('invoice-calc-modal').addEventListener('click', (event) => {
+    if (event.target === byId('invoice-calc-modal')) {
+      closeInvoiceCalcModal();
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      closeActionInfoModal();
+      closeInvoiceCalcModal();
+    }
+  });
 
   document.querySelectorAll('.view-tab').forEach((button) => {
     button.addEventListener('click', () => {
@@ -1103,7 +2405,9 @@ async function init() {
 
   try {
     await loadConfig();
-    setProgress({ label: 'Ready', percent: 0, spinning: false });
+    if (!state.lastScenarioRecord) {
+      setProgress({ label: 'Ready', percent: 0, spinning: false });
+    }
   } catch (error) {
     showFormError(error.message);
     setProgress({ label: 'Failed to load config', percent: 100, spinning: false });

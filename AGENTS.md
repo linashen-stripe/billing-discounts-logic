@@ -31,11 +31,10 @@ The app shows every API call, every invoice, and the discount state before and a
 | Type | Stripe params | How the countdown works |
 |------|--------------|------------------------|
 | **Duration-in-months** | `duration: 'repeating', duration_in_months: 3` | Calendar-month counter starts from the date the discount was first applied to the customer. Applies to all invoices within those 3 calendar months regardless of billing cycle resets. |
-| **Service-period** | `duration: 'repeating', duration_in_months: 3` applied at subscription item level, or tracked per billing cycle | Counter tracks N billing periods. Each paid invoice consumes one period. Counter does NOT reset on mid-cycle upgrades — it continues counting paid invoices. |
+| **Service-period (preview)** | `duration: 'service_period', service_period: { interval, interval_count, iterations }` | The coupon itself defines the cadence. Example: `interval: 'month', interval_count: 1, iterations: { count: 3, type: 'count' }` means 3 one-month service periods. Do not translate this to `duration_in_months`, raw invoice counts, or "1 yearly invoice = 1 SPC cycle". Inspect actual invoice/discount output to see how Stripe applies it. |
 
-> **Note on terminology**: Stripe's API uses `duration_in_months` for both types — the difference is
-> in *how the expiry is tracked*. Document this clearly in the UI: duration-in-months coupons expire
-> on a fixed calendar date; service-period coupons expire after N invoices are paid.
+> **Important**: Preview service-period coupons require Stripe API version
+> `2026-03-25.preview`. This app pins that version in both runtime config and `setup.js`.
 
 ### Discount behaviour during subscription updates
 
@@ -75,11 +74,12 @@ Flow:
 |----|------|------|-------|----------|
 | `D1` | Duration-month-flat | Duration-in-months | $20 off | 3 months |
 | `D2` | Duration-month-pct | Duration-in-months | 20% off | 3 months |
-| `D3` | Service-period-flat | Service-period | $20 off | 3 billing cycles |
-| `D4` | Service-period-pct | Service-period | 20% off | 3 billing cycles |
+| `D3` | Service-period-flat | Service-period | $20 off | 3 monthly service periods |
+| `D4` | Service-period-pct | Service-period | 20% off | 3 monthly service periods |
 
 ```js
 // setup.js coupon creation pattern
+// Stripe API version: 2026-03-25.preview
 const coupons = [
   {
     name: 'Duration-month-flat',
@@ -100,16 +100,40 @@ const coupons = [
     name: 'Service-period-flat',
     amount_off: 2000,
     currency: 'usd',
-    duration: 'repeating',
-    duration_in_months: 3,
-    metadata: { demo: 'billing-discounts', coupon: 'D3', duration_type: 'service_period' },
+    duration: 'service_period',
+    service_period: {
+      interval: 'month',
+      interval_count: 1,
+      iterations: {
+        count: 3,
+        type: 'count',
+      },
+    },
+    metadata: {
+      demo: 'billing-discounts',
+      coupon: 'D3',
+      catalog_version: '2026-03-25.preview.v1',
+      duration_type: 'service_period_preview',
+    },
   },
   {
     name: 'Service-period-pct',
     percent_off: 20,
-    duration: 'repeating',
-    duration_in_months: 3,
-    metadata: { demo: 'billing-discounts', coupon: 'D4', duration_type: 'service_period' },
+    duration: 'service_period',
+    service_period: {
+      interval: 'month',
+      interval_count: 1,
+      iterations: {
+        count: 3,
+        type: 'count',
+      },
+    },
+    metadata: {
+      demo: 'billing-discounts',
+      coupon: 'D4',
+      catalog_version: '2026-03-25.preview.v1',
+      duration_type: 'service_period_preview',
+    },
   },
 ];
 ```
@@ -173,25 +197,26 @@ At Day 10 the customer upgrades from monthly to annual. Stripe prorates the rema
 credits it, and starts a fresh annual billing cycle from today. Billing anchor resets.
 
 The anchor reset is the key variable here: for duration-in-months coupons the calendar clock keeps
-running. For service-period coupons, the new annual plan is 1 billing cycle so if 1 of 3 periods
-was consumed, only 2 remain on the annual plan.
+running. For preview service-period coupons, do NOT assume the annual plan becomes "1 SPC cycle per
+year". The coupon cadence remains whatever is defined on `service_period`, and the app should show
+that configured cadence separately from the observed discounted billing invoices.
 
 | Scenario | Initial Discount | Upgrade Action | Key observation |
 |----------|-----------------|----------------|-----------------|
 | B-D1-1 | D1 (dur-month $20 off) | Omit discounts | Discount inherited. Annual invoice = $1000 - $20 = $980 IF within 3-month window from original apply date. After 3 months from apply date, discount expires regardless of annual renewal. |
 | B-D1-2 | D1 (dur-month $20 off) | Pass same D1 | Test if passing the same coupon resets the 3-month calendar window. If yes: annual invoice = $980 for up to 3 months. |
-| B-D1-3 | D1 (dur-month $20 off) | Replace with D3 (svc-period $20 off) | Old D1 removed. D3 now tracks billing cycles: Annual plan = 1 cycle per year. D3 gives $20 off for next 3 renewals (3 years). Observe: does $20 flat off apply to the full $1000 annual? |
+| B-D1-3 | D1 (dur-month $20 off) | Replace with D3 (svc-period $20 off) | Old D1 removed. D3 now follows its coupon-defined monthly SPC cadence. Observe how Stripe applies that SPC after the anchor reset instead of assuming "3 yearly renewals". |
 | B-D1-4 | D1 (dur-month $20 off) | Remove | Full price annual. Invoice: $1000. |
 | B-D2-1 | D2 (dur-month 20% off) | Omit discounts | Discount inherited. Annual invoice = $800 IF within 3-month window. |
 | B-D2-2 | D2 (dur-month 20% off) | Pass same D2 | Counter reset test. Annual invoice: $800. Compare expiry with B-D2-1. |
-| B-D2-3 | D2 (dur-month 20% off) | Replace with D4 (svc-period 20% off) | Old D2 removed. D4 cycle-tracked: applies to next 3 annual renewals. Annual invoice: $800 for 3 years. |
+| B-D2-3 | D2 (dur-month 20% off) | Replace with D4 (svc-period 20% off) | Old D2 removed. D4 now follows its coupon-defined monthly SPC cadence. Inspect the upgrade and subsequent billing invoices rather than assuming "3 annual renewals". |
 | B-D2-4 | D2 (dur-month 20% off) | Remove | Full price. Annual invoice: $1000. |
-| B-D3-1 | D3 (svc-period $20 off) | Omit discounts | 1 cycle consumed on monthly. 2 service periods remaining on annual (= 2 years of $20 off). Annual invoice: $980. |
-| B-D3-2 | D3 (svc-period $20 off) | Pass same D3 | Test if cycle counter resets to 3. Annual invoice: $980. Compare remaining cycles with B-D3-1. |
+| B-D3-1 | D3 (svc-period $20 off) | Omit discounts | Discount inherited. The SPC cadence remains coupon-defined monthly periods; inspect the saved discount state and observed discounted billing invoices rather than translating it to "2 years remaining". |
+| B-D3-2 | D3 (svc-period $20 off) | Pass same D3 | Test if Stripe creates a fresh SPC discount object. Compare the discount object/timestamps and observed discounted billing invoices with B-D3-1. |
 | B-D3-3 | D3 (svc-period $20 off) | Replace with D1 (dur-month $20 off) | Old D3 removed. D1 applied with a fresh 3-month calendar clock. Annual invoice: $980 but only for 3 calendar months — so discount expires before the annual renewal. |
 | B-D3-4 | D3 (svc-period $20 off) | Remove | Full price. Annual invoice: $1000. |
-| B-D4-1 | D4 (svc-period 20% off) | Omit discounts | 1 cycle consumed. 2 remaining. Annual invoice: $800. |
-| B-D4-2 | D4 (svc-period 20% off) | Pass same D4 | Counter reset test. Annual invoice: $800. |
+| B-D4-1 | D4 (svc-period 20% off) | Omit discounts | Discount inherited. The SPC cadence remains coupon-defined monthly periods; inspect actual invoice/discount output instead of assuming "2 yearly cycles left". |
+| B-D4-2 | D4 (svc-period 20% off) | Pass same D4 | Test if Stripe creates a fresh SPC discount object. Compare with B-D4-1. |
 | B-D4-3 | D4 (svc-period 20% off) | Replace with D2 (dur-month 20% off) | Old D4 removed. D2 applied fresh. 3-month calendar window vs annual billing cycle: discount likely expires long before next annual renewal. |
 | B-D4-4 | D4 (svc-period 20% off) | Remove | Full price. Annual invoice: $1000. |
 
@@ -806,12 +831,14 @@ annual renewal on Feb 1 next year.
 **Impact:** The customer effectively gets the discount on only ONE annual invoice (the upgrade
 invoice), not the full 3 months of stated benefit.
 
-**Decision point:** If the intent is "3 months of discounted billing", a **service-period coupon**
-(D3/D4) is the right choice for customers who may switch billing intervals — it counts invoices,
-not calendar time.
+**Decision point:** If the intent is "coupon-defined recurring discount periods" rather than a fixed
+calendar window, a **service-period coupon** (D3/D4) is the right choice for customers who may
+switch billing intervals. Its cadence comes from the coupon's `service_period` object, not from
+`duration_in_months` and not from a raw invoice counter.
 
 **Scenario to watch:** B-D1-1 vs B-D3-1. The upcoming invoice for B-D1-1 (annual renewal in ~1
-year) should show $0 discount (expired). B-D3-1 should still show $20 off (2 cycles remaining).
+year) should show $0 discount (expired). For B-D3-1, inspect the saved discount object and observed
+discounted billing invoices rather than assuming a specific "cycles remaining" count.
 
 ---
 
@@ -849,17 +876,19 @@ fresh annual cycle from the upgrade date.
 
 ---
 
-### Pitfall 5 — Does the upgrade invoice consume a service-period cycle?
+### Pitfall 5 — Do not model preview SPC as "invoice count left"
 
-When a subscription with a service-period coupon (D3/D4) is upgraded, an upgrade invoice is
-generated immediately. It is unclear whether this invoice counts as one of the 3 service periods.
+When a subscription with a preview service-period coupon (D3/D4) is upgraded, an upgrade invoice is
+generated immediately. It is tempting to turn the SPC into "N invoices left" or "annual plan = 1
+cycle", but that is the wrong abstraction for this demo.
 
-**Two possible behaviours:**
-- **Invoice counts as a period:** D3 has 2 cycles remaining after upgrade
-- **Invoice does not count:** D3 still has 3 cycles remaining (or 2 if original creation counted)
+**Correct mental model:** the coupon defines the SPC cadence. The app should show:
+- the configured `service_period` cadence from the coupon
+- whether Stripe returned the same or a fresh discount object after upgrade
+- the observed discounted billing invoices, only as evidence while inspecting behavior
 
-The app result for A-D3-1 (inherit) will definitively show how Stripe handles this. Check the
-`discount.end` or remaining period count on the subscription after the upgrade invoice is paid.
+The app result for A-D3-1 and B-D3-1 should be used to inspect how Stripe handled the upgrade. Do
+not present "remaining invoices" as authoritative SPC state unless Stripe exposes that directly.
 
 ---
 
@@ -882,7 +911,7 @@ the effective benefit much smaller than on the monthly plan.
 | Discount continues but restart the clock | Pass `discounts: [{ coupon: same_id }]` explicitly |
 | Swap discount type (e.g. calendar→cycle) | Pass `discounts: [{ coupon: new_id }]` |
 | Remove discount on upgrade | Pass `discounts: []` |
-| Discount should survive billing interval change | Use service-period (cycle) coupon, not duration-in-months |
+| Discount should survive billing interval change with coupon-defined cadence | Use preview service-period coupons with explicit `service_period` settings |
 | Give equivalent monthly benefit on annual plan | Use `percent_off` coupon, or create annual-specific flat amount |
 | Preview upgrade invoice before committing | Use `stripe.invoices.retrieveUpcoming()` with `subscription_items` |
 

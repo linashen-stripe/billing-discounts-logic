@@ -8,6 +8,8 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
 
 const DEMO_TAG = 'billing-discounts';
+const STRIPE_API_VERSION = '2026-03-25.preview';
+const CATALOG_SCHEMA_VERSION = '2026-03-25.preview.v1';
 const CATALOG_PATH = path.join(__dirname, 'catalog.json');
 const REQUIRED_PRICE_KEYS = ['basic-monthly', 'pro-monthly', 'basic-yearly'];
 const REQUIRED_COUPON_KEYS = ['D1', 'D2', 'D3', 'D4'];
@@ -15,7 +17,7 @@ const REQUIRED_COUPON_KEYS = ['D1', 'D2', 'D3', 'D4'];
 let stripe = null;
 if (STRIPE_SECRET_KEY) {
   const Stripe = require('stripe');
-  stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' });
+  stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: STRIPE_API_VERSION });
 }
 
 let catalogCache = null;
@@ -24,6 +26,7 @@ const deepClone = (value) => JSON.parse(JSON.stringify(value));
 
 const isCatalogComplete = (catalog) => {
   if (!catalog || typeof catalog !== 'object') return false;
+  if (catalog.version !== CATALOG_SCHEMA_VERSION) return false;
 
   const priceKeys = Object.keys(catalog.prices || {});
   const couponKeys = Object.keys(catalog.coupons || {});
@@ -43,6 +46,21 @@ const loadCatalogFromFile = () => {
 
   const raw = fs.readFileSync(CATALOG_PATH, 'utf8');
   return JSON.parse(raw);
+};
+
+const buildLatestLookup = (items, keySelector) => {
+  const entries = new Map();
+
+  [...items]
+    .sort((left, right) => Number(right.created || 0) - Number(left.created || 0))
+    .forEach((item) => {
+      const key = keySelector(item);
+      if (key && !entries.has(key)) {
+        entries.set(key, item.id);
+      }
+    });
+
+  return Object.fromEntries(entries);
 };
 
 const buildCatalogFromStripe = async () => {
@@ -66,16 +84,16 @@ const buildCatalogFromStripe = async () => {
   });
 
   const coupons = couponList.data.filter(
-    (coupon) => coupon.metadata?.demo === DEMO_TAG
+    (coupon) =>
+      coupon.metadata?.demo === DEMO_TAG &&
+      coupon.metadata?.catalog_version === CATALOG_SCHEMA_VERSION
   );
 
   const catalog = {
-    prices: Object.fromEntries(
-      prices.map((price) => [price.metadata.plan, price.id])
-    ),
-    coupons: Object.fromEntries(
-      coupons.map((coupon) => [coupon.metadata.coupon, coupon.id])
-    ),
+    version: CATALOG_SCHEMA_VERSION,
+    stripe_api_version: STRIPE_API_VERSION,
+    prices: buildLatestLookup(prices, (price) => price.metadata?.plan),
+    coupons: buildLatestLookup(coupons, (coupon) => coupon.metadata?.coupon),
   };
 
   persistCatalog(catalog);
@@ -105,9 +123,11 @@ const invalidateCatalog = () => {
 
 module.exports = {
   CATALOG_PATH,
+  CATALOG_SCHEMA_VERSION,
   DEMO_TAG,
   HOST,
   PORT,
+  STRIPE_API_VERSION,
   STRIPE_PUBLISHABLE_KEY,
   STRIPE_SECRET_KEY,
   getCatalog,
